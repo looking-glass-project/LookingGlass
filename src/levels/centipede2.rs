@@ -102,6 +102,9 @@ struct Centipede {
     poses: Vec<(usize, Vec3, Quat)>,
     alive: bool,
     arena_trigger: Collider,
+    /// The cutscene's stand-in Alice, launched by ant_trigger1 and left to slide on her own.
+    fake: Option<(Player, f32)>,
+    snap: std::collections::BTreeMap<String, f32>,
 }
 impl Centipede {
     fn load(a: &mut Assets, map: &Bsp) -> Result<Self> {
@@ -134,6 +137,8 @@ impl Centipede {
             poses: vec![],
             alive: true,
             arena_trigger: coop::arena_trigger(map)?,
+            fake: None,
+            snap: Default::default(),
         };
         o.rebuild(map)?;
         Ok(o)
@@ -213,6 +218,13 @@ impl LevelController for Centipede {
     }
     fn prepare_player(&mut self, s: &mut Stats, p: &mut Player) {
         self.alive = s.alive();
+        // Tunnel floors carry the ENV_SLIDING surface flag (bit 0x2): legs play `slide`.
+        // The slope is unwalkable, so Alice is never "grounded" on it and her ground normal
+        // reads flat: slide whenever she is travelling down it in the air.
+        let window = self.saved.phase == Phase::Slide
+            || self.saved.phase == Phase::Intro && self.saved.time >= self.slide_start();
+        p.sliding = window
+            && (p.ground_normal.z < 0.98 || !p.grounded && p.velocity.z < -40.);
         s.minimum_sanity = if self.saved.phase == Phase::Slide {
             30.
         } else {
@@ -297,6 +309,9 @@ impl LevelController for Centipede {
                     self.saved.phase != Phase::Intro || self.saved.time >= self.slide_start();
             }
         }
+    }
+    fn loot_sources(&self) -> Vec<crate::loot::Source> {
+        self.saved.battle.loot_sources()
     }
     fn scripted(&self) -> bool {
         matches!(

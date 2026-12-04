@@ -1140,7 +1140,7 @@ impl Menu {
                         art: String::new(), hover: String::new(),
                         click: Click::Row(4), lettering: None, setting: None, hover_sound: String::new(), click_sound: String::new() });
                     buttons.push(Button { rect: Rect::new(left, below + 14. + 90., 260., 26.),
-                        text: format!("FPS Counter: {}", if self.draft.show_fps { "On" } else { "Off" }),
+                        text: format!("FPS Counter: {}", match (self.draft.show_fps, self.draft.fps_detail, self.draft.fps_debug) { (false, _, _) => "Off", (true, false, _) => "On", (true, true, false) => "Detailed", (true, true, true) => "Debug" }),
                         art: String::new(), hover: String::new(),
                         click: Click::Row(5), lettering: None, setting: None, hover_sound: String::new(), click_sound: String::new() });
                     buttons.push(Button { rect: Rect::new(left, below + 14. + 120., 260., 26.),
@@ -1248,7 +1248,16 @@ impl Menu {
                 self.draft.msaa = levels[next];
             }
             (Page::Video, 4) => self.draft.console_hud = !self.draft.console_hud,
-            (Page::Video, 5) => self.draft.show_fps = !self.draft.show_fps,
+            (Page::Video, 5) => {
+                // Off -> On (frames and CPU) -> Detailed (adds draws, vertices and the stage split)
+                // -> Debug (adds every profiler row).
+                match (self.draft.show_fps, self.draft.fps_detail, self.draft.fps_debug) {
+                    (false, _, _) => (self.draft.show_fps, self.draft.fps_detail, self.draft.fps_debug) = (true, false, false),
+                    (true, false, _) => (self.draft.fps_detail, self.draft.fps_debug) = (true, false),
+                    (true, true, false) => self.draft.fps_debug = true,
+                    (true, true, true) => (self.draft.show_fps, self.draft.fps_detail, self.draft.fps_debug) = (false, false, false),
+                }
+            }
             (Page::Video, 6) => self.draft.fps_plate = !self.draft.fps_plate,
             (Page::Audio, 0) => {
                 self.draft_audio.music = (self.draft_audio.music + delta * 0.05).clamp(0., 1.)
@@ -1460,10 +1469,11 @@ impl Menu {
         }
     }
     fn draw_mirror(&mut self) {
-        let eye = vec3(125., 0., 38.);
+        // Fitted to a native screenshot: head top at ~20% of the mirror, cropped at the thighs.
+        let eye = vec3(85., 0., 51.);
         set_camera(&Camera3D {
             position: eye,
-            target: vec3(0., 0., 33.),
+            target: vec3(0., 0., 51.),
             up: Vec3::Z,
             fovy: 40f32.to_radians(),
             z_near: 1.,
@@ -1480,24 +1490,27 @@ impl Menu {
                 color: vec3(0.97, 0.97, 0.82),
                 radius: self.lightning,
                 only_models: false,
+                additive: false,
                 flare: false,
             }]
         } else {
             vec![]
         });
         self.material.bind();
-        self.mirror.draw_filtered(
-            "idle_stand_rocktoes",
-            get_time() as f32,
-            true,
-            crate::skeletal::Transform {
-                translation: Vec3::ZERO,
-                rotation: Quat::from_rotation_z(-0.2),
-            },
-            1.,
-            false,
-            &["material15", "material16", "material17"],
-        );
+        crate::lighting::without_grid(|| {
+            self.mirror.draw_filtered(
+                "idle_stand_rocktoes",
+                get_time() as f32,
+                true,
+                crate::skeletal::Transform {
+                    translation: Vec3::ZERO,
+                    rotation: Quat::from_rotation_z(-0.2),
+                },
+                1.,
+                false,
+                &["material15", "material16", "material17"],
+            );
+        });
         gl_use_default_material();
         crate::lighting::fixture_lights(vec![]);
         set_default_camera();
@@ -1841,6 +1854,21 @@ impl Menu {
     /// The world loop does not advance while this modal loop is running.
     /// The original console title screen: art covering the window and a "Press START" prompt.
     /// Returns false when the player quit. Does nothing without the art.
+    fn draw_title(title: &Texture2D) {
+        let (w, h) = (screen_width(), screen_height());
+        clear_background(BLACK);
+        let scale = (w / 1280.).max(h / 720.);
+        let size = vec2(1280., 720.) * scale;
+        draw_texture_ex(title, (w - size.x) * 0.5, (h - size.y) * 0.5, WHITE,
+            DrawTextureParams { dest_size: Some(size), ..Default::default() });
+    }
+    /// First launch frame: the American McGee's Alice title art, not the main-menu backdrop.
+    pub fn launch_backdrop(&mut self) {
+        match &self.title {
+            Some(title) => Self::draw_title(title),
+            None => self.backdrop(),
+        }
+    }
     pub async fn title_screen(&mut self, prefs: &Preferences, audio: &mut audio::Audio, input: &mut crate::input::Input) -> bool {
         let Some(title) = self.title.clone() else { return true };
         show_mouse(false);
@@ -1853,11 +1881,7 @@ impl Menu {
             input.update(prefs, focused);
             audio.update(0., Vec3::ZERO, 0., true, true);
             let (w, h) = (screen_width(), screen_height());
-            clear_background(BLACK);
-            let scale = (w / 1280.).max(h / 720.);
-            let size = vec2(1280., 720.) * scale;
-            draw_texture_ex(&title, (w - size.x) * 0.5, (h - size.y) * 0.5, WHITE,
-                DrawTextureParams { dest_size: Some(size), ..Default::default() });
+            Self::draw_title(&title);
             let canvas = Canvas::new(w, h);
             let pulse = 0.75 + 0.25 * ((get_time() * 2.).sin() as f32);
             self.ui.font.draw(canvas, &crate::input::pad_text(if input.using_pad { "Press Start" } else { "Press Enter" }),
@@ -2004,6 +2028,14 @@ impl Menu {
                             || mouse_wheel().1 < 0.)
                     {
                         Some(Click::ControlsPage(1))
+                    } else if page == Page::LoadSave
+                        && (input.pad_pressed("LB") || is_key_pressed(KeyCode::PageUp))
+                    {
+                        Some(Click::SavePage(-1))
+                    } else if page == Page::LoadSave
+                        && (input.pad_pressed("RB") || is_key_pressed(KeyCode::PageDown))
+                    {
+                        Some(Click::SavePage(1))
                     } else {
                         None
                     };

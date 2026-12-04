@@ -454,6 +454,7 @@ impl Art {
             color: vec3(1., 1., 0.),
             radius: 100.,
             only_models: false,
+            additive: false,
             flare: false,
         })
     }

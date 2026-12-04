@@ -217,6 +217,35 @@ impl Piece {
             half,
         }
     }
+    /// Live pieces are solid to each other: an overlapping pair is pushed apart along the
+    /// line between them (native Actor::Push moves an actor that blocks another's step).
+    pub fn separate(pieces: &mut [&mut Piece], world: &World) {
+        let bodies: Vec<_> = pieces
+            .iter()
+            .map(|p| (p.active && p.health > 0.).then(|| p.target(0)))
+            .collect();
+        let mut push = vec![Vec3::ZERO; pieces.len()];
+        for x in 0..bodies.len() {
+            for y in x + 1..bodies.len() {
+                let (Some(a), Some(b)) = (&bodies[x], &bodies[y]) else { continue };
+                let d = b.center - a.center;
+                let flat = d.truncate();
+                let gap = a.half.x + b.half.x;
+                if d.z.abs() >= a.half.z + b.half.z || flat.length() >= gap {
+                    continue;
+                }
+                let dir = if flat.length() > 0.01 { flat.normalize() } else { Vec2::X };
+                let shove = dir.extend(0.) * (gap - flat.length()) * 0.5;
+                push[x] -= shove;
+                push[y] += shove;
+            }
+        }
+        for ((p, body), delta) in pieces.iter_mut().zip(bodies).zip(push) {
+            if let (Some(t), true) = (body, delta.length_squared() > 1e-6) {
+                p.feet = crate::combat::walk_body(world, p.feet, delta, vec3(t.half.x, t.half.x, 25.));
+            }
+        }
+    }
     pub fn loops(&self) -> bool {
         matches!(
             self.phase,

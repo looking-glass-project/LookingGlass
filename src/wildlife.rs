@@ -221,6 +221,9 @@ pub struct Creature {
     last_seen: Option<Vec3>,
     #[serde(default)]
     memory: f32,
+    /// Seconds since the last 20 Hz actor think (spider state transitions).
+    #[serde(default)]
+    think: f32,
     #[serde(default)]
     pub chains: Vec<Chain>,
     /// CHARGE_ENEMY time left after a chain encased the enemy (ENEMY_STUNNED).
@@ -260,6 +263,7 @@ impl Creature {
             detour: Default::default(),
             last_seen: None,
             memory: 0.,
+            think: 0.,
             chains: Vec::new(),
             stunned: 0.,
         }
@@ -438,6 +442,10 @@ impl Creature {
             self.web = None;
         }
     }
+    /// Native CHANCE: `(rand & 0x7fff) / 32768 < p`.
+    fn chance(&mut self, p: f32) -> bool {
+        (self.random() & 0x7fff) as f32 / 32768. < p
+    }
     fn random(&mut self) -> usize {
         self.random = self.random.wrapping_mul(1664525).wrapping_add(1013904223);
         (self.random >> 16) as usize
@@ -490,6 +498,12 @@ impl Creature {
         let speed = if self.kind.spider() { 450. } else { 550. };
         self.velocity =
             delta.with_z(0.).normalize_or_zero() * speed + Vec3::Z * if wall { 80. } else { 280. };
+        if self.kind.spider() && !wall {
+            // JumpAttack "450": a ballistic arc (gravity 800) that lands on the enemy.
+            let h = delta.truncate().length().max(1.);
+            let t = h / speed;
+            self.velocity.z = (delta.z / t + 0.5 * 800. * t).clamp(100., 700.);
+        }
         self.airborne = 0.;
         self.set(if wall { Phase::WallJump } else { Phase::Leap });
     }
@@ -528,6 +542,7 @@ impl Creature {
         height: f32,
         damage: f32,
         once: bool,
+        poison: bool,
         out: &mut Feedback,
     ) {
         let start = self.target(0).center;
@@ -545,7 +560,11 @@ impl Creature {
             let bit = if id == crate::dice::SUMMON { 2 } else { 1 };
             if !once || self.contacts & bit == 0 {
                 self.contacts |= bit;
-                out.strike(id, damage, forward * 35., DamageKind::Other);
+                if poison {
+                    out.strike_poison(id, damage, forward * 35.);
+                } else {
+                    out.strike(id, damage, forward * 35., DamageKind::Other);
+                }
             }
         }
     }
@@ -616,16 +635,18 @@ impl Creature {
             return;
         }
         if pursuing
-            && matches!(
+            && (matches!(
                 self.phase,
                 Phase::Idle | Phase::Wake | Phase::Walk | Phase::Run | Phase::Windup
-            )
+            ) || (self.kind.spider() && matches!(self.phase, Phase::Melee | Phase::Ranged)))
         {
             let angle = (delta.y.atan2(delta.x) - self.yaw + std::f32::consts::PI)
                 .rem_euclid(std::f32::consts::TAU)
                 - std::f32::consts::PI;
+            // c_spider.tik `turnspeed 9`: 9 degrees per 20 Hz think (180 deg/s) for spiders.
+            let rate = if self.kind.spider() { std::f32::consts::PI } else { 2.5 };
             self.yaw =
-                (self.yaw + angle.clamp(-2.5 * DT, 2.5 * DT)).rem_euclid(std::f32::consts::TAU);
+                (self.yaw + angle.clamp(-rate * DT, rate * DT)).rem_euclid(std::f32::consts::TAU);
         }
         let facing = delta.truncate().length_squared() < 1.
             || vec2(self.yaw.cos(), self.yaw.sin()).dot(delta.truncate().normalize_or_zero()) > 0.8;
@@ -687,6 +708,71 @@ impl Creature {
                         self.set(Phase::Windup);
                         return;
                     }
+                } else if self.kind.spider() {
+                    // c_spider.st APPROACH / CHARGE, evaluated on the 20 Hz think in script order.
+                    // ANIM_DONE is sticky (the walk/run clip has played once); CHANCE rolls per think.
+                    self.think += DT;
+                    if self.think >= 0.05 {
+                        self.think -= 0.05;
+                        let done = self.time >= duration;
+                        let can_jump = world.sweep(b.center, aim, b.half).fraction >= 1.;
+                        let ceiling = |me: &Self| {
+                            let top = b.center + Vec3::Z * 400.;
+                            let hit = world.sweep(b.center, top, Vec3::splat(1.));
+                            let _ = me;
+                            (!hit.start_solid && hit.fraction < 1. && hit.fraction > 0.15)
+                                .then(|| b.center.lerp(top, hit.fraction))
+                        };
+                        if self.phase == Phase::Walk {
+                            if done && distance >= 350. {
+                                self.set(Phase::Run);
+                                return;
+                            }
+                            if visible && distance < 110. && self.chance(0.333) {
+                                self.variant = 0;
+                                self.set(Phase::Melee);
+                                return;
+                            }
+                            if done && visible && distance < 275. && self.chance(0.3) {
+                                self.set(Phase::Ranged);
+                                return;
+                            }
+                            if done && visible && distance >= 200. && self.chance(0.3) {
+                                self.leap(delta, false);
+                                return;
+                            }
+                            if done && visible && distance >= 300. && self.chance(0.4) {
+                                if let Some(point) = ceiling(self) {
+                                    self.web = Some(point);
+                                    self.set(Phase::WebStart);
+                                    return;
+                                }
+                            }
+                            if done && visible && !can_jump {
+                                if let Some(point) = ceiling(self) {
+                                    self.web = Some(point);
+                                    self.set(Phase::WebStart);
+                                    return;
+                                }
+                            }
+                        } else {
+                            if done && visible && self.chance(0.5) {
+                                self.leap(delta, false);
+                                return;
+                            }
+                            if done && visible && !can_jump {
+                                if let Some(point) = ceiling(self) {
+                                    self.web = Some(point);
+                                    self.set(Phase::WebStart);
+                                    return;
+                                }
+                            }
+                            if distance < 275. {
+                                self.set(Phase::Walk);
+                                return;
+                            }
+                        }
+                    }
                 } else if visible && facing && self.cooldown == 0. {
                     if self.kind != Kind::Phantom {
                         if distance < if self.kind.spider() { 110. } else { 130. } * self.scale {
@@ -722,7 +808,7 @@ impl Creature {
                     }
                 }
                 let run = distance > 500.;
-                if self.kind != Kind::Phantom && run != (self.phase == Phase::Run) {
+                if self.kind != Kind::Phantom && !self.kind.spider() && run != (self.phase == Phase::Run) {
                     self.set(if run { Phase::Run } else { Phase::Walk });
                 }
                 let motion = if self.kind == Kind::Phantom {
@@ -794,6 +880,7 @@ impl Creature {
                             if self.kind.spider() { 2. } else { 32. },
                             damage,
                             true,
+                            self.kind.spider(),
                             out,
                         );
                     }
@@ -817,7 +904,7 @@ impl Creature {
                     for (i, cue) in cues.iter().enumerate() {
                         if self.cues & (1 << i) == 0 && self.time >= *cue as f32 * frame {
                             self.cues |= 1 << i;
-                            self.strike(world, eye, 270., 8., 4., 10., true, out);
+                            self.strike(world, eye, 270., 8., 4., 10., true, false, out);
                         }
                     }
                 } else if self.kind == Kind::Phantom {
@@ -890,10 +977,10 @@ impl Creature {
             }
             Phase::Land => {
                 if self.kind.spider() {
-                    self.strike(world, eye, 110., 4., 2., 10., true, out);
+                    self.strike(world, eye, 110., 4., 2., 10., true, true, out);
                 } else if self.cues == 0 && self.time >= 2. * frame {
                     self.cues = 1;
-                    self.strike(world, eye, 130., 24., 32., 20., true, out);
+                    self.strike(world, eye, 130., 24., 32., 20., true, false, out);
                 }
                 if self.time >= duration {
                     self.set(Phase::Recover);

@@ -55,7 +55,7 @@ struct Spec {
     no_deadtime: bool,
     burst: Option<(f32, u32)>,
     name: String,
-    light: Option<(Vec3, f32, bool, bool)>,
+    light: Option<(Vec3, f32, bool, bool, bool)>,
     light_style: String,
     min_velocity: Vec3,
     constrain: Option<Vec3>,
@@ -79,6 +79,8 @@ struct Spec {
     color: Vec3,
     random_roll: bool,
     sphere: bool,
+    /// `inwardsphere R`: spawn on a sphere of radius R, facing the centre (velocity x runs inward).
+    inward: Option<f32>,
     start_off: bool,
     /// First `angles` value: a sprite emitted at pitch 90 lies flat (the splash ripple rings).
     angles_pitch: Option<f32>,
@@ -114,6 +116,7 @@ impl Default for Spec {
             color: Vec3::ONE,
             random_roll: false,
             sphere: false,
+            inward: None,
             start_off: false,
             angles_pitch: None,
             flat: false,
@@ -171,7 +174,12 @@ fn parse(text: &str) -> Vec<Spec> {
                             vec3(r, g, b).clamp(Vec3::ZERO, Vec3::splat(2.)),
                             radius,
                             t.iter().any(|s| s == "onlylightents"),
-                            radius <= 1.,
+                            // cgame ORs the 6th token into the renderer flags: lensflare=1,
+                            // viewlensflare=2. Only the radius-1 lens-flare entity keeps its
+                            // legacy flare; essences carry neither token.
+                            radius <= 1.
+                                || t.iter().any(|s| s == "lensflare" || s == "viewlensflare"),
+                            t.iter().any(|s| s == "additive"),
                         ));
                     }
                 }
@@ -235,6 +243,7 @@ fn parse(text: &str) -> Vec<Spec> {
             }
             "randomroll" => s.random_roll = true,
             "sphere" => s.sphere = true,
+            "inwardsphere" => s.inward = Some(n(1).unwrap_or(0.).clamp(0., 4096.)),
             "startoff" => s.start_off = true,
             "angles" => s.angles_pitch = n(1),
             _ => {}
@@ -401,12 +410,13 @@ pub(crate) fn declared_lights(
         .filter(|s| !s.start_off)
         .filter_map(|s| {
             s.light.map(
-                |(color, radius, only_models, flare)| crate::lighting::Light {
+                |(color, radius, only_models, flare, additive)| crate::lighting::Light {
                     position: sampled(s.offset, &mut 1),
                     color,
                     radius,
                     only_models,
                     flare,
+                    additive,
                 },
             )
         })
@@ -416,8 +426,8 @@ pub(crate) fn declared_lights(
 pub(crate) fn attached_lights(assets: &mut Assets, name: &str) -> Result<Vec<(String, Option<String>, bool, crate::lighting::Light)>> {
     let text = String::from_utf8_lossy(&assets.read(&format!("models/{name}.tik"))?).into_owned();
     Ok(parse(&text).into_iter().filter_map(|s| {
-        s.light.map(|(color, radius, only_models, flare)| (s.name, s.tag, !s.start_off, crate::lighting::Light {
-            position: sampled(s.offset, &mut 1), color, radius, only_models, flare,
+        s.light.map(|(color, radius, only_models, flare, additive)| (s.name, s.tag, !s.start_off, crate::lighting::Light {
+            position: sampled(s.offset, &mut 1), color, radius, only_models, flare, additive,
         }))
     }).collect())
 }
@@ -536,16 +546,16 @@ impl Steam {
             .filter(|e| e.enabled)
             .filter_map(|e| {
                 e.spec.light.map(
-                    |(color, radius, only_models, flare)| crate::lighting::Light {
-                        // Essence pickups glow at their tag_light, the gem's centre, with a halo.
+                    |(color, radius, only_models, flare, additive)| crate::lighting::Light {
+                        // The light sits at its emitter tag; the halo is the tik's own meta.spr particles.
                         position: e.origin
                             + sampled(e.spec.offset, &mut 1) * e.scale
-                            + e.rotation * sampled(e.spec.axis_offset, &mut 1) * e.scale
-                            + if e.essence { Vec3::Z * 14. * e.scale } else { Vec3::ZERO },
+                            + e.rotation * sampled(e.spec.axis_offset, &mut 1) * e.scale,
                         color: e.light_color.unwrap_or(color),
                         radius: radius * e.scale,
                         only_models,
-                        flare: flare || e.essence,
+                        flare,
+                        additive,
                     },
                 )
             })
@@ -988,9 +998,24 @@ impl Steam {
                 if self.puffs.len() >= 4096 {
                     break;
                 }
-                let offset = sampled(e.spec.offset, &mut self.seed)
+                let mut offset = sampled(e.spec.offset, &mut self.seed)
                     + e.rotation * sampled(e.spec.axis_offset, &mut self.seed);
-                let axis = if e.spec.sphere {
+                let mut inward_frame = None;
+                if let Some(radius) = e.spec.inward {
+                    let out = vec3(
+                        random(&mut self.seed) * 2. - 1.,
+                        random(&mut self.seed) * 2. - 1.,
+                        random(&mut self.seed) * 2. - 1.,
+                    )
+                    .normalize_or_zero();
+                    if out != Vec3::ZERO {
+                        offset += out * radius;
+                        inward_frame = Some(Quat::from_rotation_arc(Vec3::X, -out));
+                    }
+                }
+                let axis = if let Some(frame) = inward_frame {
+                    frame * Vec3::X
+                } else if e.spec.sphere {
                     vec3(
                         random(&mut self.seed) * 2. - 1.,
                         random(&mut self.seed) * 2. - 1.,
@@ -1000,7 +1025,8 @@ impl Steam {
                 } else {
                     e.rotation * Vec3::X
                 };
-                let velocity = sampled(e.spec.velocity, &mut self.seed) + axis * e.spec.forward;
+                let local = sampled(e.spec.velocity, &mut self.seed);
+                let velocity = inward_frame.map_or(local, |f| f * local) + axis * e.spec.forward;
                 self.puffs.push(Puff {
                     position: e.origin + offset * e.scale,
                     constraint_center: e.origin + offset,
@@ -1031,7 +1057,37 @@ impl Steam {
             atmosphere.apply(m, camera);
         }
     }
-    pub fn draw_one(&self, index: usize, camera: Vec3, direction: Vec3) {
+    /// Draw puffs in the given order, merging consecutive ones that share a texture and blend
+    /// into a single mesh (same quads, same order, far fewer effect submissions).
+    pub fn draw_ordered(&self, order: &[usize], camera: Vec3) {
+        let mut batch: Option<(Texture2D, bool, Vec<Vertex>, Vec<u16>)> = None;
+        let flush = |batch: &mut Option<(Texture2D, bool, Vec<Vertex>, Vec<u16>)>, this: &Self| {
+            if let Some((texture, additive, vertices, indices)) = batch.take() {
+                gl_use_material(&this.materials[usize::from(additive)]);
+                crate::render_fx::effect(
+                    &Mesh { vertices, indices, texture: Some(texture) },
+                    if additive { crate::materials::Blend::Add } else { crate::materials::Blend::Alpha },
+                );
+            }
+        };
+        for &i in order {
+            let direction = (self.puffs[i].position - camera).normalize_or_zero();
+            let (quad, texture, additive) = self.puff_quad(i, camera, direction);
+            let same = batch.as_ref().is_some_and(|(t, a, v, _)| {
+                *a == additive && t.raw_miniquad_id() == texture.raw_miniquad_id() && v.len() + 4 <= 65532
+            });
+            if !same {
+                flush(&mut batch, self);
+                batch = Some((texture, additive, Vec::new(), Vec::new()));
+            }
+            let (_, _, vertices, indices) = batch.as_mut().unwrap();
+            let base = vertices.len() as u16;
+            vertices.extend(quad);
+            indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        flush(&mut batch, self);
+    }
+    fn puff_quad(&self, index: usize, camera: Vec3, direction: Vec3) -> ([Vertex; 4], Texture2D, bool) {
         let p = &self.puffs[index];
         let e = &self.emitters[p.emitter];
         let (right, up) = if e.spec.flat {
@@ -1040,7 +1096,6 @@ impl Steam {
             let right = direction.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
             (right, right.cross(direction).normalize_or_zero())
         };
-        gl_use_material(&self.materials[usize::from(e.additive)]);
         let radius = p.size * (1. + e.spec.growth * p.age).max(0.);
         let x = (right * p.roll.cos() + up * p.roll.sin()) * radius;
         let y = (-right * p.roll.sin() + up * p.roll.cos()) * radius;
@@ -1049,32 +1104,22 @@ impl Steam {
             * (p.age / e.spec.fade_in.max(0.02)).min(1.)
             * (camera.distance(p.position) / 28.).min(1.);
         let color = Color::new(e.spec.color.x, e.spec.color.y, e.spec.color.z, opacity);
-        let vertices = [
-            p.position - x - y,
-            p.position + x - y,
-            p.position + x + y,
-            p.position - x + y,
-        ]
-        .into_iter()
-        .zip([vec2(0., 1.), vec2(1., 1.), vec2(1., 0.), vec2(0., 0.)])
-        .map(|(position, uv)| Vertex {
-            position,
-            uv,
+        let corners = [p.position - x - y, p.position + x - y, p.position + x + y, p.position - x + y];
+        let uvs = [vec2(0., 1.), vec2(1., 1.), vec2(1., 0.), vec2(0., 0.)];
+        let quad = std::array::from_fn(|k| Vertex {
+            position: corners[k],
+            uv: uvs[k],
             color: color.into(),
             normal: Vec4::ZERO,
-        })
-        .collect();
+        });
+        (quad, e.textures[e.stage.frame(p.age)].clone(), e.additive)
+    }
+    pub fn draw_one(&self, index: usize, camera: Vec3, direction: Vec3) {
+        let (vertices, texture, additive) = self.puff_quad(index, camera, direction);
+        gl_use_material(&self.materials[usize::from(additive)]);
         crate::render_fx::effect(
-            &Mesh {
-                vertices,
-                indices: vec![0, 1, 2, 0, 2, 3],
-                texture: Some(e.textures[e.stage.frame(p.age)].clone()),
-            },
-            if e.additive {
-                crate::materials::Blend::Add
-            } else {
-                crate::materials::Blend::Alpha
-            },
+            &Mesh { vertices: vertices.to_vec(), indices: vec![0, 1, 2, 0, 2, 3], texture: Some(texture) },
+            if additive { crate::materials::Blend::Add } else { crate::materials::Blend::Alpha },
         );
     }
 }
@@ -1510,13 +1555,8 @@ impl Attached {
             .map(|(i, p)| (i, p.position.distance_squared(camera)))
             .collect();
         order.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for (i, _) in order {
-            self.steam.draw_one(
-                i,
-                camera,
-                (self.steam.puffs[i].position - camera).normalize_or_zero(),
-            );
-        }
+        let order: Vec<usize> = order.into_iter().map(|(i, _)| i).collect();
+        self.steam.draw_ordered(&order, camera);
         gl_use_default_material();
     }
     fn sample(

@@ -2678,6 +2678,9 @@ pub(crate) mod tests {
                 })
                 .collect(),
             fogs: Vec::new(),
+            lightgrid: Default::default(),
+            spherelights: Vec::new(),
+            spherelight_lists: Vec::new(),
             shaders: vec![Shader {
                 name: String::new(),
                 flags: 0,
@@ -2691,6 +2694,7 @@ pub(crate) mod tests {
             world_surfaces: 0..0,
             planes,
             side_planes: (0..12).collect(),
+            side_shaders: vec![0; 12],
             brushes: vec![
                 MapBrush {
                     sides: 0..6,

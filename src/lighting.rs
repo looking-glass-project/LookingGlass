@@ -11,6 +11,9 @@ pub struct Light {
     pub radius: f32,
     pub only_models: bool,
     pub flare: bool,
+    /// The tik's `additive` dlight flag: the renderer screen-blends it over the lit surface
+    /// instead of modulating (alice.exe FUN_0048ce10 state 0x824 vs 0x823).
+    pub additive: bool,
 }
 thread_local! {
     static LIGHTS: RefCell<Vec<Light>> = const {RefCell::new(Vec::new())};
@@ -18,9 +21,72 @@ thread_local! {
     static FIGURE_QUEUE: RefCell<Vec<(Vec3, Vec<[Vec3; 3]>)>> = const {RefCell::new(Vec::new())};
     static SHADOW: RefCell<Option<Texture2D>> = const {RefCell::new(None)};
     static FLARE: RefCell<Option<Texture2D>> = const {RefCell::new(None)};
+    /// Every dlight submitted this frame, before the shader's visibility cull and 8-light cap.
+    static FRAME_LIGHTS: RefCell<Vec<Light>> = const {RefCell::new(Vec::new())};
     static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static APPLIED: RefCell<Vec<(usize, u64, bool)>> = const { RefCell::new(Vec::new()) };
+    static GRID: RefCell<Option<crate::bsp::LightGrid>> = const {RefCell::new(None)};
     static CROQUET: RefCell<Vec<Light>> = const {RefCell::new(Vec::new())};
+}
+/// The frame's dynamic lights (renderer dlights, alice.exe `DAT_01bb8090`) for entity lighting.
+pub fn dynamic_lights() -> Vec<Light> {
+    // alice.exe FUN_004a5ac0 switches to the per-vertex dlight path whenever the frame has any
+    // dlight (`DAT_01bb808c` > 0), however far (pickups' dlights count map-wide). The per-light
+    // range test then happens in the entity light, so hand it the whole frame list.
+    FRAME_LIGHTS.with(|l| l.borrow().clone())
+}
+/// Installs the loaded map's lightgrid for model shading.
+pub fn set_grid(grid: crate::bsp::LightGrid) {
+    GRID.with(|g| *g.borrow_mut() = Some(grid));
+}
+/// Native entity lighting (alice.exe FUN_004a6180): ambient plus the directed term for a world point.
+pub fn grid_light(point: Vec3) -> Option<crate::bsp::GridLight> {
+    let mut grid = GRID.with(|g| g.borrow().as_ref().and_then(|g| g.sample(point)))?;
+    // Dynamic lights feed the directed term, as alice.exe FUN_004a6640 does after the grid sample:
+    // radius * 30000 / d^2 times the light colour for every light in range, the direction stays the
+    // grid's (dlights steer it only in no-world UI renders, rdflags & 1), then ambient and directed are scaled together so the
+    // largest directed channel is at most 255.
+    LIGHTS.with(|lights| {
+        for light in lights.borrow().iter() {
+            let offset = light.position - point;
+            let distance = offset.length();
+            if distance > light.radius || !light.color.is_finite() {
+                continue;
+            }
+            grid.directed += light.color * (light.radius * 30000. / (distance * distance).max(1.));
+        }
+    });
+    let peak = grid.directed.max_element();
+    if peak > 255. {
+        let scale = 255. / peak;
+        grid.directed *= scale;
+        grid.ambient *= scale;
+    }
+    grid.ambient = grid.ambient.min(Vec3::splat(255.));
+    Some(grid)
+}
+/// Runs `draw` without the dynamic lights positioned within `radius` of `point`: an entity does not
+/// receive the light its own emitter carries (the centipede larva's dim red dlight tints Alice
+/// and the floor, not the larva).
+pub fn without_lights_near<R>(point: Vec3, radius: f32, draw: impl FnOnce() -> R) -> R {
+    let saved = LIGHTS.with(|v| {
+        let mut v = v.borrow_mut();
+        let saved = v.clone();
+        v.retain(|l| l.position.distance(point) > radius);
+        saved
+    });
+    APPLIED.with(|a| a.borrow_mut().clear());
+    let result = draw();
+    LIGHTS.with(|v| *v.borrow_mut() = saved);
+    APPLIED.with(|a| a.borrow_mut().clear());
+    result
+}
+/// Runs `draw` with no map lightgrid (menu scenes that are not placed inside a map).
+pub fn without_grid<R>(draw: impl FnOnce() -> R) -> R {
+    let saved = GRID.with(|g| g.borrow_mut().take());
+    let result = draw();
+    GRID.with(|g| *g.borrow_mut() = saved);
+    result
 }
 pub fn select(mut lights: Vec<Light>, eye: Vec3, world: &World) {
     lights.retain(|l| {
@@ -28,6 +94,7 @@ pub fn select(mut lights: Vec<Light>, eye: Vec3, world: &World) {
     });
     lights.sort_by(|a, b| score(*b, eye).total_cmp(&score(*a, eye)));
     lights.truncate(32);
+    FRAME_LIGHTS.with(|v| *v.borrow_mut() = lights.clone());
     // A bounded visibility query rejects lights fully hidden from this room.
     lights.retain(|l| world.sweep(eye, l.position, Vec3::ZERO).fraction >= 0.995);
     lights.truncate(8);
@@ -38,6 +105,7 @@ fn score(light: Light, eye: Vec3) -> f32 {
     light.radius / (light.position.distance(eye) + light.radius)
 }
 pub(crate) fn fixture_lights(lights: Vec<Light>) {
+    FRAME_LIGHTS.with(|v| *v.borrow_mut() = lights.clone());
     LIGHTS.with(|v| *v.borrow_mut() = lights.into_iter().take(8).collect());
     GENERATION.with(|g| g.set(g.get() + 1));
 }
@@ -59,9 +127,44 @@ pub fn fragment(source: &str) -> String {
     for i in 0..8 {
         s += &format!("uniform vec4 FxLight{i}; uniform vec4 FxColor{i};\n");
     }
+    // Every light, as before (actors and effects shade with this one).
     s += "vec3 dynamicLight(vec3 position){vec3 light=vec3(0.0);\n";
     for i in 0..8 {
         s+=&format!("if(FxColor{i}.w>0.5)light+=FxColor{i}.rgb*max(0.0,1.0-distance(position,FxLight{i}.xyz)/max(FxLight{i}.w,0.001));\n");
+    }
+    s += "return light;}\n";
+    // Lights that are not additive: modulated by the surface, the original path.
+    s += "vec3 dynamicLightFlat(vec3 position){vec3 light=vec3(0.0);\n";
+    for i in 0..8 {
+        s+=&format!("if(FxColor{i}.w>0.5&&FxColor{i}.w<1.5)light+=FxColor{i}.rgb*max(0.0,1.0-distance(position,FxLight{i}.xyz)/max(FxLight{i}.w,0.001));\n");
+    }
+    s += "return light;}\n";
+    // Native lobe coordinates (FUN_0048ce10): the offset to the light with the normal's largest
+    // component dropped (axis chosen by |nx|,|ny|,|nz|), not the true in-plane distance.
+    s += "float lobeOffset(vec3 d, vec3 n){vec3 a=abs(n);if(a.x<=a.y){if(a.y<=a.z)return length(d.xy);return length(d.xz);}if(a.x<=a.z)return length(d.xy);return length(d.yz);}\n";
+    // Non-additive lights through the same projected lobe (FUN_0048ce10, blend DST_COLOR ONE):
+    // the pass adds framebuffer*src, so it scales the already lit pixel instead of the bare
+    // texture. Only for surfaces with a known normal.
+    s += "vec3 projectedFlat(vec3 position, vec3 n){vec3 light=vec3(0.0);vec3 d;float r;float h;float rho;float k;\n";
+    for i in 0..8 {
+        s+=&format!(
+            "if(FxColor{i}.w>0.5&&FxColor{i}.w<1.5){{d=FxLight{i}.xyz-position;r=max(FxLight{i}.w,0.001);\
+h=dot(d,n);rho=lobeOffset(d,n);k=max(0.0,1.0-abs(h)/r)*clamp(1.0-rho*1.5/r,0.0,1.0)*0.984;light+=FxColor{i}.rgb*k;}}\n");
+    }
+    s += "return light;}\n";
+    // Additive lights as the original projected-light pass computes them
+    // (alice.exe FUN_0048ce10): colour scaled by 1-|plane distance|/radius, times the
+    // gfx/2d/proj_lobe radial ramp whose edge sits at two thirds of the radius in the
+    // surface plane. A surface without a known normal (a model drawn with the world shader) takes no
+    // projected light: the native pass needs the vertex normal, and a spherical stand-in
+    // washed tables and bug-lamp bulbs flat.
+    s += "vec3 additiveLight(vec3 position, vec3 n){vec3 light=vec3(0.0);vec3 d;float r;float h;float rho;float k;\n";
+    for i in 0..8 {
+        s+=&format!(
+            "if(FxColor{i}.w>1.5){{d=FxLight{i}.xyz-position;r=max(FxLight{i}.w,0.001);\
+if(dot(n,n)>0.5){{h=dot(d,n);rho=lobeOffset(d,n);k=max(0.0,1.0-abs(h)/r)*clamp(1.0-rho*1.5/r,0.0,1.0)*0.984;}}\
+else{{k=0.0;}}\
+light+=FxColor{i}.rgb*k;}}\n");
     }
     s += "return light;}\n";
     source.replace("// LIGHTS", &s)
@@ -103,7 +206,7 @@ fn write_lights(material: &Material, model: bool, enabled: bool) {
             );
             material.set_uniform(
                 COLOR_NAMES[i],
-                light.map_or(Vec4::ZERO, |l| l.color.extend(1.)),
+                light.map_or(Vec4::ZERO, |l| l.color.extend(if l.additive { 2. } else { 1. })),
             );
         }
     });
@@ -214,18 +317,21 @@ pub fn flares(eye: Vec3, direction: Vec3) {
         for l in lights.borrow().iter().filter(|l| l.flare) {
             let right = direction.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
             let up = right.cross(direction).normalize_or_zero();
-            let r = (if l.radius > 1. { l.radius * 0.3 } else { l.radius }).clamp(8., 48.);
-            let color: [u8; 4] = Color::new(
-                l.color.x,
-                l.color.y,
-                l.color.z,
-                (eye.distance(l.position) / 32.).min(1.),
-            )
-            .into();
+            // alice.exe FUN_004a0960 draws each flagged dlight (flags & 3) as a screen-space
+            // quad of constant half-size (FUN_004a0680, r_flare size cvar), tinted by the
+            // light colour. The cvar value is not recovered: ~0.032 of the view distance
+            // matches the recorded native halo.
+            let distance = eye.distance(l.position);
+            let r = if l.radius > 1. { distance * 0.06 } else { l.radius }.clamp(8., 4000.);
+            let peak = l.color.max_element().max(0.001);
+            let tint = if l.radius > 1. { (l.color / peak).lerp(Vec3::ONE, 0.3) } else { l.color };
+            let color: [u8; 4] = Color::new(tint.x, tint.y, tint.z, (distance / 32.).min(1.)).into();
+            // Native halo reads as a bright core inside a soft glow: a wide and a tight pass.
+            for scale in [1., 0.45] {
             let vertices = [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)]
                 .into_iter()
                 .map(|(x, y)| Vertex {
-                    position: l.position + (right * x + up * y) * r,
+                    position: l.position + (right * x + up * y) * r * scale,
                     uv: vec2(x * 0.5 + 0.5, 0.5 - y * 0.5),
                     normal: Vec4::ZERO,
                     color,
@@ -239,6 +345,7 @@ pub fn flares(eye: Vec3, direction: Vec3) {
                 },
                 crate::materials::Blend::Add,
             );
+            }
         }
     });
 }
@@ -254,6 +361,7 @@ mod tests {
                 color: Vec3::ONE,
                 radius: 100.,
                 only_models: false,
+                additive: false,
                 flare: false,
             })
             .collect::<Vec<_>>();
@@ -277,6 +385,7 @@ mod tests {
                 color: Vec3::ONE,
                 radius: 100.,
                 only_models: false,
+                additive: false,
                 flare: true,
             }],
             Vec3::ZERO,
@@ -313,6 +422,7 @@ pub fn queue_figure(feet: Vec3, triangles: Vec<[Vec3; 3]>) {
 }
 /// Draw (and clear) the queued actor shadows: nearest `MAX_FIGURES` to the camera.
 pub fn flush_figures(world: &World, camera: Vec3) {
+    let _span = crate::frame_profile::span("figure_shadows");
     const MAX_FIGURES: usize = 16;
     const MAX_DISTANCE: f32 = 2500.;
     let mut queued = FIGURE_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()));
@@ -366,16 +476,23 @@ fn figure_shadow_slot(slot: usize, world: &World, feet: Vec3, triangles: &[[Vec3
         }
         let lo = a.min(b).min(c).floor().max(Vec2::ZERO);
         let hi = a.max(b).max(c).ceil().min(Vec2::splat(n as f32 - 1.));
+        if hi.x < lo.x || hi.y < lo.y {
+            continue;
+        }
+        // Edge functions are linear in the pixel centre, so step them instead of dividing per pixel;
+        // the inside test (all barycentrics >= 0, area > 0) is unchanged.
+        let (step0, step1) = (vec2(b.y - c.y, c.x - b.x), vec2(c.y - a.y, a.x - c.x));
         for y in lo.y as usize..=hi.y as usize {
-            for x in lo.x as usize..=hi.x as usize {
-                let p = vec2(x as f32 + 0.5, y as f32 + 0.5);
-                let w0 = (b - p).perp_dot(c - p) / area;
-                let w1 = (c - p).perp_dot(a - p) / area;
-                let w2 = 1. - w0 - w1;
-                if w0 >= 0. && w1 >= 0. && w2 >= 0. {
-                    let l = &mut layers[y * n + x];
+            let start = vec2(lo.x + 0.5, y as f32 + 0.5);
+            let mut e0 = (b - start).perp_dot(c - start);
+            let mut e1 = (c - start).perp_dot(a - start);
+            let row = &mut layers[y * n..(y + 1) * n];
+            for l in &mut row[lo.x as usize..=hi.x as usize] {
+                if e0 >= 0. && e1 >= 0. && area - e0 - e1 >= 0. {
                     *l = l.saturating_add(1);
                 }
+                e0 += step0.x;
+                e1 += step1.x;
             }
         }
     }

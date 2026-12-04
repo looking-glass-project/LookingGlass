@@ -101,6 +101,7 @@ impl Realm {
         if let Some(i) = self.saved.coop.as_ref().unwrap().actor { self.pair_pose(i, players[i].player); }
         self.rebuild(map)?;
         world.set_dynamic(fixed.iter().cloned().chain(self.colliders()).collect());
+        world.set_bodies(self.cast_bodies());
         Ok(())
     }
     pub(super) fn pair_contacts(&mut self, dt: f32, players: &mut [CoopPlayer<'_>;2]) -> Option<usize> {

@@ -1073,6 +1073,9 @@ impl Audio {
         for (path, origin) in &feedback.spatial_sounds {
             self.world_effect_at(path, *origin);
         }
+        for (path, origin, volume) in &feedback.volume_sounds {
+            self.queue(path, Some(*origin), *volume);
+        }
     }
     pub fn world_effect_at(&mut self, path: &str, origin: Vec3) {
         self.queue(path, Some(origin), 1.);

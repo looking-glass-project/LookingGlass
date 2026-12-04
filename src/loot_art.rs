@@ -134,7 +134,7 @@ impl Art {
         }
         let pose = crate::skeletal::Transform {
             translation: origin,
-            rotation: Quat::from_rotation_z(clock * 0.4),
+            rotation: Quat::IDENTITY, // native essences bob and animate their texture but do not rotate
         };
         let meshes = match growing {
             Some(age) => self.growing[i].meshes_at(pose, 1., true, age, false),
@@ -176,7 +176,7 @@ impl Art {
         gl_use_default_material();
         // While growing, the clip's own emitters (drawn by the caller) replace the idle sparks.
         if growing.is_none() {
-            self.effects[i].draw(clock, origin, 0.4, eye, atmosphere);
+            self.effects[i].draw(clock, origin, 0., eye, atmosphere);
         }
     }
 }

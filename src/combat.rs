@@ -192,6 +192,20 @@ pub struct Timing {
     pub hit: f32,
     pub pain: f32,
     pub death: f32,
+    /// `run_2walk` (END_CHARGE) duration, 0 when the model has no such clip.
+    pub settle: f32,
+    /// `walk_2attack` (ATTACK_READY) duration, 0 when absent.
+    pub ready: f32,
+    /// `staffcock` (READY_STATE) duration, 0 when absent.
+    pub cock: f32,
+    /// Second variants: the state files ask for `pain` / `attack` and the tikis define
+    /// `pain1`/`pain2` and `attack1`/`attack2`; one is picked at random.
+    pub pain2: f32,
+    pub attack2: f32,
+    pub hit2: f32,
+    /// `walk_2attack` carries its own server `melee` (club 7 -> 10, diamond 6 -> 1): time and damage.
+    pub ready_hit: f32,
+    pub ready_damage: f32,
 }
 /// Co-op keeps the legacy Alice ID for single-player and self-inflicted hits.
 pub const COOP_BLUE: usize = 5_000_001;
@@ -225,6 +239,8 @@ pub struct PlayerFeedback {
 #[derive(Default)]
 pub struct Feedback {
     pub players: [PlayerFeedback; 2],
+    /// Alice took MOD poison damage this tick (starts the DrugFade view effect).
+    pub poison: bool,
     pub will_drain: f32,
     pub cue_sounds: Vec<(String, Vec3)>,
     pub damage: f32,
@@ -232,6 +248,8 @@ pub struct Feedback {
     pub summon_hits: Vec<Hit>,
     pub sounds: Vec<&'static str>,
     pub spatial_sounds: Vec<(&'static str, Vec3)>,
+    /// Positional sounds with a tik volume (`sound name channel volume min_distance`).
+    pub volume_sounds: Vec<(&'static str, Vec3, f32)>,
     /// Players encased in a Phantasmagoria ice block this tick.
     pub freeze: Vec<usize>,
     /// Velocity added to Alice without the knockback control lock (SuckEnemy).
@@ -256,6 +274,7 @@ impl Feedback {
             a.impulse += b.impulse;
             a.will_drain += b.will_drain;
         }
+        self.poison |= other.poison;
         self.damage += other.damage;
         self.impulse += other.impulse;
         self.will_drain += other.will_drain;
@@ -265,6 +284,7 @@ impl Feedback {
         self.summon_hits.extend(other.summon_hits);
         self.sounds.extend(other.sounds);
         self.spatial_sounds.extend(other.spatial_sounds);
+        self.volume_sounds.extend(other.volume_sounds);
         self.cue_sounds.extend(other.cue_sounds);
     }
     pub fn drain_will(&mut self, id: usize, amount: f32) {
@@ -284,6 +304,11 @@ impl Feedback {
     }
     pub fn launch(&mut self, id: usize, from: Vec3, velocity: Vec3) {
         if id == crate::dice::ALICE { self.launch = Some((from, velocity)) } else { self.strike(id, 0., velocity, DamageKind::Other) }
+    }
+    /// A MOD poison hit: ordinary damage, and on Alice the DrugFade view effect.
+    pub fn strike_poison(&mut self, id: usize, damage: f32, impulse: Vec3) {
+        self.strike(id, damage, impulse, DamageKind::Other);
+        self.poison |= id != crate::dice::SUMMON;
     }
     pub fn strike(&mut self, id: usize, damage: f32, impulse: Vec3, kind: DamageKind) {
         if let Some(slot) = player_slot(id) {
@@ -463,6 +488,15 @@ pub struct Guard {
     /// Running after an enemy still far away (the original's CHARGE state).
     #[serde(default)]
     charging: bool,
+    /// Native transition state in progress: 1 END_CHARGE `run_2walk`, 2 ATTACK_READY
+    /// `walk_2attack`, 3 READY_STATE `staffcock`. It runs on `time` and holds position.
+    #[serde(default)]
+    lead: u8,
+    #[serde(default)]
+    readied: bool,
+    /// Random pain/attack variant (0 or 1) chosen when the state is entered.
+    #[serde(default)]
+    pick: u8,
     #[serde(default)]
     detour: navigation::Detour,
     #[serde(default)]
@@ -550,6 +584,9 @@ impl Guard {
             falling: 0.,
             placed: false,
             charging: false,
+            lead: 0,
+            readied: false,
+            pick: 0,
             detour: Default::default(),
             roll: 0.,
             lost: 0.,
@@ -590,8 +627,18 @@ impl Guard {
         } else if self.holding && self.state == State::Chase {
             // Original HOLD_POSITION / cooldown: stand and watch, never run in place.
             "idle"
+        } else if self.state == State::Chase && self.lead == 1 {
+            "run_2walk"
+        } else if self.state == State::Chase && self.lead == 2 {
+            "walk_2attack"
+        } else if self.state == State::Chase && self.lead == 3 {
+            "staffcock"
         } else if self.charging && self.state == State::Chase {
             "run"
+        } else if self.pick == 1 && self.state == State::Pain {
+            "pain2"
+        } else if self.pick == 1 && self.state == State::Attack {
+            "attack2"
         } else {
             self.state.clip()
         }
@@ -601,6 +648,10 @@ impl Guard {
             self.state = state;
             self.time = 0.;
             self.hit = false;
+            if matches!(state, State::Pain | State::Attack) {
+                // Resolved in `step`, where the model's variant clips are known.
+                self.pick = 2;
+            }
         }
     }
     pub fn hit(&mut self, hit: Hit) -> Option<&'static str> {
@@ -691,6 +742,14 @@ impl Guard {
             burst.step(dt, world);
         }
         self.feet += self.recoil.step(dt, world, self.target(0));
+        if self.pick == 2 {
+            let has = match self.state {
+                State::Pain => timing.pain2 > 0.,
+                State::Attack => timing.attack2 > 0.,
+                _ => false,
+            };
+            self.pick = u8::from(has && self.random() < 0.5);
+        }
         self.time += dt;
         self.cooldown = (self.cooldown - dt).max(0.);
         let bodies = self.opponents.bodies(eye);
@@ -803,10 +862,16 @@ impl Guard {
                     "sound/character/cardguard/club/alert1.wav"
                 });
             }
-            State::Alert if self.time >= timing.alert => self.set_state(State::Chase),
-            State::Pain if self.time >= timing.pain => self.set_state(State::Chase),
+            State::Alert if self.time >= timing.alert => {
+                self.set_state(State::Chase);
+                // READY_STATE: the diamond guard cocks its staff before approaching.
+                if timing.cock > 0. {
+                    self.lead = 3;
+                }
+            }
+            State::Pain if self.time >= if self.pick == 1 { timing.pain2 } else { timing.pain } => self.set_state(State::Chase),
             State::Attack => {
-                if !self.hit && self.time >= timing.hit {
+                if !self.hit && self.time >= if self.pick == 1 { timing.hit2 } else { timing.hit } {
                     self.hit = true;
                     if self.ranged && visible {
                         let position = self.target(0).center;
@@ -830,13 +895,43 @@ impl Guard {
                         out.strike(victim, 12., Vec3::ZERO, DamageKind::Other);
                     }
                 }
-                if self.time >= timing.attack {
+                if self.time >= if self.pick == 1 { timing.attack2 } else { timing.attack } {
                     self.cooldown = 0.65;
                     self.set_state(State::Chase);
                 }
             }
             State::Chase => {
-                if !engaged || self.lost > 12. {
+                let duration = match self.lead {
+                    1 => timing.settle,
+                    2 => timing.ready,
+                    _ => timing.cock,
+                };
+                if self.lead != 0 && self.time >= duration {
+                    self.lead = 0;
+                }
+                if self.lead != 0 && engaged && self.lost <= 12. {
+                    // Native transition states have no movement behaviour: hold still.
+                    if self.lead == 2
+                        && !self.hit
+                        && timing.ready_damage > 0.
+                        && self.time >= timing.ready_hit
+                    {
+                        self.hit = true;
+                        if visible
+                            && distance <= 100. * self.scale + reach.x
+                            && delta.z.abs() < 55. * self.scale + reach.z
+                            && delta
+                                .truncate()
+                                .normalize_or_zero()
+                                .dot(vec2(self.yaw.cos(), self.yaw.sin()))
+                                > 0.5
+                        {
+                            out.strike(victim, timing.ready_damage, Vec3::ZERO, DamageKind::Other);
+                        }
+                    }
+                } else if !engaged || self.lost > 12. {
+                    self.lead = 0;
+                    self.readied = false;
                     self.holding = false;
                     self.stuck = 0.;
                     self.charging = false;
@@ -845,7 +940,13 @@ impl Guard {
                 } else {
                     // CHARGE: run while the enemy is still far off, otherwise APPROACH on foot.
                     let far = if self.ranged { 250. } else { 150. };
+                    let was_charging = self.charging;
                     self.charging = visible && distance > far && self.stuck < 0.5;
+                    if was_charging && !self.charging && timing.settle > 0. {
+                        // END_CHARGE: run_2walk once the enemy is within range.
+                        self.lead = 1;
+                        self.time = 0.;
+                    }
                     let melee = distance < 100. * self.scale + reach.x
                         && delta.z.abs() < 55. * self.scale + reach.z;
                     // WALK_ATTACK/CHARGE_ATTACK: shoot now and then while hunting.
@@ -869,7 +970,14 @@ impl Guard {
                         // Waiting out the attack cooldown: stand, don't walk on the spot.
                         self.holding = self.cooldown > 0.;
                         self.stuck = 0.;
-                        if self.cooldown <= 0. {
+                        if self.cooldown <= 0. && !self.readied && timing.ready > 0. {
+                            // ATTACK_READY: walk_2attack before the attack itself.
+                            self.readied = true;
+                            self.lead = 2;
+                            self.hit = false;
+                            self.time = 0.;
+                        } else if self.cooldown <= 0. {
+                            self.readied = false;
                             self.charging = false;
                             self.detour.clear();
                             self.set_state(State::Attack);
@@ -957,7 +1065,7 @@ pub(crate) fn walk_body_liquids(
     half: Vec3,
     allowed: i32,
 ) -> Vec3 {
-    walk_body_lift(world, feet, delta, half, allowed, 16.)
+    walk_body_lift(world, feet, delta, half, allowed, 16., true)
 }
 /// As `walk_body_liquids`, with a taller step so a body can climb out of a pit.
 pub(crate) fn walk_body_lift(
@@ -967,6 +1075,21 @@ pub(crate) fn walk_body_lift(
     half: Vec3,
     allowed: i32,
     step: f32,
+    corners: bool,
+) -> Vec3 {
+    walk_body_slope(world, feet, delta, half, allowed, step, corners, 0.65)
+}
+/// As `walk_body_lift`, with the steepest walkable ground normal chosen by the caller.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn walk_body_slope(
+    world: &World,
+    feet: Vec3,
+    delta: Vec3,
+    half: Vec3,
+    allowed: i32,
+    step: f32,
+    corners: bool,
+    min_normal: f32,
 ) -> Vec3 {
     let lift = Vec3::Z * step;
     let center = feet + Vec3::Z * (half.z + 0.1);
@@ -979,20 +1102,23 @@ pub(crate) fn walk_body_lift(
     if across.start_solid || across.fraction < 1. {
         return feet;
     }
-    let down = world.sweep(raised + delta, raised + delta - Vec3::Z * 34., half);
-    if down.start_solid || down.fraction >= 1. || down.normal.z < 0.65 {
+    // The drop must reach back down past the lift: a fixed 34 only landed on ground within
+    // 30..64 of the feet, so a pit rim under 30 high was never found and the body stayed put.
+    let drop = Vec3::Z * (step + 18.);
+    let down = world.sweep(raised + delta, raised + delta - drop, half);
+    if down.start_solid || down.fraction >= 1. || down.normal.z < min_normal {
         return feet;
     }
-    let next =
-        (raised + delta).lerp(raised + delta - Vec3::Z * 34., down.fraction) - Vec3::Z * half.z;
+    let next = (raised + delta).lerp(raised + delta - drop, down.fraction) - Vec3::Z * half.z;
     // Every hull corner needs ground, but within two stair treads: an 18-unit
     // probe refused each descending stair (a 32-unit hull spans two 16-unit
     // treads), stalling enemies at the top of steps. Real drops still stop them.
-    for x in [-half.x + 1., half.x - 1.] {
+    // A body climbing over a rim straddles the edge, so its far corners hang over the drop.
+    for x in [-half.x + 1., half.x - 1.].into_iter().filter(|_| corners) {
         for y in [-half.y + 1., half.y - 1.] {
             let p = next + vec3(x, y, 2.);
             let support = world.sweep(p, p - Vec3::Z * 36., Vec3::ZERO);
-            if support.start_solid || support.fraction >= 1. || support.normal.z < 0.65 {
+            if support.start_solid || support.fraction >= 1. || support.normal.z < min_normal {
                 return feet;
             }
         }
@@ -1147,6 +1273,14 @@ mod tests {
             hit: 0.4,
             pain: 0.3,
             death: 1.,
+            settle: 0.,
+            ready: 0.,
+            cock: 0.,
+            pain2: 0.,
+            attack2: 0.,
+            hit2: 0.,
+            ready_hit: 0.,
+            ready_damage: 0.,
         }
     }
     fn floor() -> World {

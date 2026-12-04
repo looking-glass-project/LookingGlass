@@ -32,9 +32,15 @@ pub fn air(breath: &crate::water::Breath, ui: &crate::ui::Ui) {
 }
 
 thread_local! {
+    static FXCOUNT: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+    static FXTIME: std::cell::Cell<[f32; 3]> = const { std::cell::Cell::new([0.; 3]) };
     static PERF: std::cell::Cell<(f32, usize, usize)> = const { std::cell::Cell::new((0., 0, 0)) };
     static SPLIT: std::cell::Cell<[f32; 5]> = const { std::cell::Cell::new([0.; 5]) };
     static LOOP: std::cell::Cell<[f32; 11]> = const { std::cell::Cell::new([0.; 11]) };
+    static ICE: std::cell::Cell<(bool, bool, f32)> = const { std::cell::Cell::new((false, false, 0.)) };
+    static ACTORS: std::cell::Cell<[f32; 7]> = const { std::cell::Cell::new([0.; 7]) };
+    /// Smoothed milliseconds of the finer `pre_*` / `fxr_*` spans (predraw and effect-run breakdown).
+    static EXTRA: std::cell::RefCell<std::collections::BTreeMap<&'static str, f32>> = std::cell::RefCell::default();
 }
 /// Where the frame's CPU time went (world draw, actors, effects, lighting, everything else).
 pub fn set_split(cpu_ms: f32, spans: &std::collections::BTreeMap<&'static str, f64>) {
@@ -43,7 +49,7 @@ pub fn set_split(cpu_ms: f32, spans: &std::collections::BTreeMap<&'static str, f
         get(&["world_draw"]),
         get(&["npcs", "movers"]),
         get(&["particles", "scene_particles_etc", "level_art_draw", "level_art_effects"]),
-        get(&["lighting_select"]),
+        get(&["lighting_select", "figure_shadows"]),
         0.,
     ];
     v[4] = (cpu_ms - v[..4].iter().sum::<f32>()).max(0.);
@@ -56,10 +62,35 @@ pub fn set_split(cpu_ms: f32, spans: &std::collections::BTreeMap<&'static str, f
         let old = p.get();
         p.set(std::array::from_fn(|i| old[i] * 0.9 + l[i] * 0.1));
     });
+    let parts = ["a_alice", "a_ashadow", "a_npcs", "a_blood", "a_power", "level_art_draw", "fx_finish"];
+    FXTIME.with(|p| {
+        let old = p.get();
+        let now = [spans.get("fx_sort"), spans.get("fx_runs"), spans.get("fx_flush")].map(|v| v.copied().unwrap_or(0.) as f32);
+        p.set(std::array::from_fn(|i| old[i] * 0.9 + now[i] * 0.1));
+    });
+    EXTRA.with(|e| {
+        let mut e = e.borrow_mut();
+        for (name, ms) in spans.iter().filter(|(n, _)| n.starts_with("pre_") || n.starts_with("fxr_") || *n == &"lighting_select") {
+            let old = e.get(name).copied().unwrap_or(0.);
+            e.insert(name, old * 0.9 + *ms as f32 * 0.1);
+        }
+    });
+    ACTORS.with(|p| {
+        let old = p.get();
+        p.set(std::array::from_fn(|i| old[i] * 0.9 + spans.get(parts[i]).copied().unwrap_or(0.) as f32 * 0.1));
+    });
     SPLIT.with(|p| {
         let old = p.get();
         p.set(std::array::from_fn(|i| old[i] * 0.9 + v[i] * 0.1));
     });
+}
+/// Debug row: whether Alice's floor is slick, whether she is grounded, and her horizontal speed.
+pub fn set_ice_debug(on_ice: bool, grounded: bool, speed: f32) {
+    ICE.with(|c| c.set((on_ice, grounded, speed)));
+}
+/// Effect triangles and groups queued for this frame's depth-sorted flush.
+pub fn set_fx(triangles: usize, groups: usize, runs: usize) {
+    FXCOUNT.with(|c| c.set((triangles, groups, runs)));
 }
 /// CPU milliseconds spent building the last frame, with its draw-pass and animated-vertex counts.
 pub fn set_perf(cpu_ms: f32, draws: usize, verts: usize) {
@@ -278,12 +309,14 @@ impl Hud {
             let (cpu, draws, verts) = PERF.with(std::cell::Cell::get);
             let size = 24. * text_scale;
             // Fixed columns, so growing numbers never run into the next field.
-            let fields = [
+            let mut fields = vec![
                 (format!("{fps} FPS"), "000 FPS"),
                 (format!("cpu {cpu:.1}ms"), "cpu 00.0ms"),
-                (format!("{draws} draws"), "0000 draws"),
-                (format!("{verts} verts"), "000000 verts"),
             ];
+            if prefs.fps_detail {
+                fields.push((format!("{draws} draws"), "0000 draws"));
+                fields.push((format!("{verts} verts"), "000000 verts"));
+            }
             let gap = 14. * text_scale;
             let total: f32 = fields.iter().map(|(_, w)| self.ui.font.width(w, size) + gap).sum::<f32>() - gap;
             if prefs.fps_plate {
@@ -291,7 +324,7 @@ impl Hud {
                     6. * text_scale,
                     4. * text_scale,
                     total + 12. * text_scale,
-                    size * 3.4 + 14. * text_scale,
+                    (if prefs.fps_debug { size * 8. } else if prefs.fps_detail { size * 1.8 } else { size * 0.9 }) + 14. * text_scale,
                     Color::new(0., 0., 0., 0.7),
                 );
             }
@@ -300,19 +333,44 @@ impl Hud {
                 self.ui.label(text, x, 28. * text_scale, size, Color::from_hex(0xffffff));
                 x += self.ui.font.width(widest, size) + gap;
             }
+            if prefs.fps_detail {
             let s = SPLIT.with(std::cell::Cell::get);
             let line = format!(
                 "world {:.1}  actors {:.1}  fx {:.1}  light {:.1}  other {:.1}",
                 s[0], s[1], s[2], s[3], s[4]
             );
             self.ui.label(&line, 12. * text_scale, 28. * text_scale + size, size * 0.8, Color::from_hex(0xffffff));
+            if prefs.fps_debug {
             let l = LOOP.with(std::cell::Cell::get);
             let rows = [
                 format!("input {:.1}  story {:.1}  player {:.1}  enc {:.1}  glue {:.1}  weapons {:.1}", l[0], l[1], l[2], l[3], l[4], l[5]),
                 format!("camera {:.1}  predraw {:.1}  scene {:.1}  actors {:.1}  ui {:.1}", l[6], l[7], l[8], l[9], l[10]),
+                {
+                    let a = ACTORS.with(std::cell::Cell::get);
+                    format!("alice {:.1}  ashadow {:.1}  npcs {:.1}  blood {:.1}  power {:.1}  art {:.1}  fxdraw {:.1}", a[0], a[1], a[2], a[3], a[4], a[5], a[6])
+                },
             ];
+            let hitches = crate::frame_profile::recent_hitches();
+            let hitch_row = if hitches.is_empty() {
+                "hitches none".to_string()
+            } else {
+                format!("hitches {}", hitches.iter().take(4)
+                    .map(|(label, ms, ago)| format!("{label} {ms:.0}ms {ago:.0}s ago"))
+                    .collect::<Vec<_>>().join("  "))
+            };
+            let t = FXTIME.with(std::cell::Cell::get);
+            let (tris, groups, runs_n) = FXCOUNT.with(std::cell::Cell::get);
+            let fx_row = format!("fx sort {:.1}  runs {:.1}  flush {:.1}  tris {tris}  groups {groups}  draws {runs_n}", t[0], t[1], t[2]);
+            let (ice, ground, speed) = ICE.with(std::cell::Cell::get);
+            let ice_row = format!("ice {}  grounded {}  speed {speed:.1}", if ice { "YES" } else { "no" }, if ground { "yes" } else { "no" });
+            let extra_row = EXTRA.with(|e| format!("parts {}", e.borrow().iter()
+                .map(|(n, ms)| format!("{} {ms:.1}", n.trim_start_matches("pre_")))
+                .collect::<Vec<_>>().join("  ")));
+            let rows = [rows.to_vec(), vec![fx_row, extra_row, hitch_row, ice_row, crate::entity_light::debug_row()]].concat();
             for (n, row) in rows.iter().enumerate() {
                 self.ui.label(row, 12. * text_scale, 28. * text_scale + size * (1.8 + 0.8 * n as f32), size * 0.8, Color::from_hex(0xffffff));
+            }
+            }
             }
         }
         if !inventory {

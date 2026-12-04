@@ -230,6 +230,42 @@ impl Blood {
             texture: key,
         });
     }
+    /// Native `floordecal lava_puddle1_1 24`: a radius-24 puddle on the floor under `at`.
+    pub fn puddle(
+        &mut self,
+        assets: &mut Assets,
+        specs: &BTreeMap<String, texture::MaterialSpec>,
+        world: &World,
+        at: Vec3,
+    ) {
+        let key = "lava_puddle1_1".to_string();
+        let loaded = self.textures.entry(key.clone()).or_insert_with(|| {
+            let path = texture::resolve(assets, &key, specs)?;
+            let image = texture::decode(assets, &path).ok()?;
+            Some(Texture2D::from_rgba8(image.width, image.height, &image.pixels))
+        });
+        if loaded.is_none() {
+            return;
+        }
+        let start = at + Vec3::Z * 16.;
+        let trace = world.sweep(start, start - Vec3::Z * 96., Vec3::splat(0.1));
+        if trace.start_solid || trace.fraction >= 1. {
+            return;
+        }
+        if self.decals.len() >= MAX_DECALS {
+            self.decals.remove(0);
+        }
+        let center = start.lerp(start - Vec3::Z * 96., trace.fraction);
+        self.decals.push(Decal {
+            center: center + trace.normal * 0.4,
+            normal: trace.normal,
+            radius: 24.,
+            spin: 0.,
+            life: 10.,
+            age: 0.,
+            texture: key,
+        });
+    }
     pub fn clear_decals(&mut self) {
         self.decals.clear();
     }

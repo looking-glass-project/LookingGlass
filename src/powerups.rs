@@ -284,8 +284,7 @@ impl Art {
             .filter_map(|d| {
                 let i = crate::loot_art::GRADES.iter().position(|g| *g == d.grade)?;
                 Some(self.grade_lights[i].iter().map(move |l| crate::lighting::Light {
-                    position: d.origin + l.position + macroquad::prelude::Vec3::Z * 14.,
-                    flare: true,
+                    position: d.origin + l.position,
                     ..*l
                 }))
             })
@@ -360,12 +359,14 @@ impl Art {
         clock: f32,
     ) {
         use macroquad::prelude::*;
+        let pre_items = crate::frame_profile::span("pre_pitems");
         self.material.atmosphere(atmosphere, camera);
         self.material.bind();
         let mut essences = Vec::new();
         for item in items {
             if stats.collected.contains(&item.id)
                 || camera.distance_squared(item.origin) > 2500. * 2500.
+                || !crate::render_fx::sphere_visible(item.origin, 64.)
             {
                 continue;
             }
@@ -419,6 +420,8 @@ impl Art {
                 true,
             );
         }
+        drop(pre_items);
+        let pre_essence = crate::frame_profile::span("pre_pessence");
         if let Some(loot) = stats.loot.get(visit) {
             essences.extend(loot.drops.iter().map(|d| {
                 (d.grade, d.origin, (d.age < crate::loot::GROW_CLIP_SECONDS).then_some(d.age))
@@ -432,16 +435,26 @@ impl Art {
                 .total_cmp(&camera.distance_squared(a.1))
         });
         for (grade, origin, growing) in essences {
+            // Dropped essences are not otherwise culled: crowded fights pile up hundreds.
+            if camera.distance_squared(origin) > 2500. * 2500.
+                || !crate::render_fx::sphere_visible(origin, 64.)
+            {
+                continue;
+            }
             self.essence
                 .draw_with(grade, origin, atmosphere, camera, clock, growing);
         }
+        drop(pre_essence);
+        let _pre_rest = crate::frame_profile::span("pre_prest");
         if let Some(loot) = stats.loot.get(visit) {
             for d in &loot.drops {
                 let Some(i) = crate::loot_art::GRADES.iter().position(|g| *g == d.grade) else {
                     continue;
                 };
+                let culled = camera.distance_squared(d.origin) > 2500. * 2500.
+                    || !crate::render_fx::sphere_visible(d.origin, 96.);
                 // The clip's own emitters (go_up from frame 40, light) run while it grows.
-                if d.age < self.grow[i].duration() {
+                if !culled && d.age < self.grow[i].duration() {
                     crate::render::depth_read_only(|| {
                         self.grow[i].draw(d.age, d.origin, 0.4, camera, atmosphere)
                     });

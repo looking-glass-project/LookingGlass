@@ -342,8 +342,17 @@ impl Stats {
     }
     pub fn fall(&mut self, speed: f32) -> f32 {
         let before = self.sanity;
-        if speed.is_finite() && speed > 550. {
-            self.damage(((speed - 550.) * 0.15).floor());
+        // fgamex86 Pmove landing (FUN_1004a2e0): impact = vz^2 * 0.0001; above 60 the
+        // fall event deals 5, above 95 deals 20 and above 135 deals 1000.
+        if speed.is_finite() {
+            let impact = speed * speed * 0.0001;
+            if impact > 135. {
+                self.damage(1000.);
+            } else if impact > 95. {
+                self.damage(20.);
+            } else if impact > 60. {
+                self.damage(5.);
+            }
         }
         before - self.sanity
     }
@@ -1067,7 +1076,8 @@ mod tests {
         }
         assert_eq!((a.will(), b.will()), (50., 50.));
         assert_eq!(a.fall(300.), 0.);
-        assert!(a.fall(800.) > 30.);
+        assert_eq!(a.fall(800.), 5.);
+        assert_eq!(a.fall(1000.), 20.);
         let before = a.will();
         a.update(0.);
         assert_eq!(a.will(), before);

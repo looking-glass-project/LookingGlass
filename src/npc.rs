@@ -6,6 +6,7 @@ pub(crate) fn garden_check(a:&mut Assets)->Result<()> { garden::check(a) }
 pub mod ant_check;
 pub mod electric_check;
 pub mod opening_check;
+mod boojum_art;
 mod burrow_art;
 pub mod burrow_check;
 mod card_art;
@@ -516,9 +517,13 @@ impl Data {
                 [
                     "walk",
                     "run",
+                    "run_2walk",
+                    "walk_2attack",
                     "alert1",
                     "attack1",
+                    "attack2",
                     "pain1",
+                    "pain2",
                     "death_1",
                     "death_3a",
                     "death_3b",
@@ -573,6 +578,14 @@ impl Data {
             hit: clips["attack1"].frame_time * 14.,
             pain: clips["pain1"].duration(),
             death: clips["death_1"].duration(),
+            settle: clips["run_2walk"].duration(),
+            ready: clips["walk_2attack"].duration(),
+            cock: 0.,
+            pain2: clips["pain2"].duration(),
+            attack2: clips["attack2"].duration(),
+            hit2: clips["attack2"].frame_time * 12.,
+            ready_hit: clips["walk_2attack"].frame_time * 7.,
+            ready_damage: 10.,
         });
         let card_muzzle = if name == "cardguard_spade" {
             let (staff, model) = crate::weapons::read_model(assets, "w_spadestaff")?;
@@ -717,6 +730,8 @@ struct Model {
     effects: BTreeMap<String, crate::particles::Attached>,
     magma_skins: Option<magma_art::Skins>,
     own_effect: Option<crate::particles::Attached>,
+    /// Ladybug acorn explosion (`fx_acorn_splode.tik` idle clip: shockwave + fire9 sprites).
+    splode: Option<crate::particles::Attached>,
     _material_layers: Vec<std::rc::Rc<crate::render_fx::Surface>>,
     face: crate::facial::Face,
     data: Data,
@@ -869,10 +884,24 @@ impl Puppet {
         transform: Transform,
         alpha: f32,
     ) {
+        self.draw_lit_afterimage(clip, time, transform, alpha, 1.);
+    }
+    /// A Phase trail copy. Drawn through the model's own `trail` shader stages
+    /// (`tcmod turb`, `alphaGen fromEntity`, `rgbGen lightingdiffuse`); `alpha` is the
+    /// entity alpha and the copy's age is its fadeout progress (fade time 1.0 s).
+    pub(crate) fn draw_lit_afterimage(
+        &mut self,
+        clip: &str,
+        time: f32,
+        transform: Transform,
+        alpha: f32,
+        _light: f32,
+    ) {
         let d = &self.0.data;
         let Some(animation) = d.clips.get(clip) else {
             return;
         };
+        let alpha = alpha.clamp(0., 1.);
         let pose = d.skeleton.global_pose(&animation.sample(time, true));
         for (surface, mesh) in d.skeleton.surfaces.iter().zip(&mut self.0.meshes) {
             if surface.name.starts_with("cap_") {
@@ -881,9 +910,20 @@ impl Puppet {
             let Some(mesh) = mesh else { continue };
             for (src, dst) in surface.vertices.iter().zip(&mut mesh.vertices) {
                 dst.position = transform.point(src.position(&pose) * d.def.scale);
-                dst.color = [255, 255, 255, (alpha.clamp(0., 1.) * 255.) as u8];
+                dst.normal = Vec4::ZERO;
+                // rgbGen lightingdiffuse: the model shader floors vertex light at 0.18, so a
+                // zero colour leaves only the dark floor plus dynamic lights (blackish copies).
+                dst.color = [0, 0, 0, 255];
             }
-            crate::render_fx::effect(mesh, crate::materials::Blend::Alpha);
+            for tri in mesh.indices.chunks_exact(3) {
+                let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+                let n = (mesh.vertices[b].position - mesh.vertices[a].position)
+                    .cross(mesh.vertices[c].position - mesh.vertices[a].position);
+                for i in [a, b, c] {
+                    mesh.vertices[i].normal += n.extend(0.);
+                }
+            }
+            crate::render_fx::skin_effect(mesh, 1. - alpha, alpha);
         }
         gl_use_default_material();
     }
@@ -1540,6 +1580,11 @@ impl Model {
                 }
             }
         }
+        let splode = if name == "c_ladybug" {
+            crate::particles::Attached::load_clip_bursts(assets, "fx_acorn_splode", Some("idle"), 0.05, specs)?
+        } else {
+            None
+        };
         let mut own_effect = crate::particles::Attached::load(assets, name, specs)?;
         if name == "c_jabberwock" {
             if let Some(effect) = &mut own_effect {
@@ -1568,6 +1613,7 @@ impl Model {
                 None
             },
             own_effect,
+            splode,
             face,
             _material_layers: material_layers,
             data,
@@ -1874,6 +1920,7 @@ pub struct Npcs {
     clock_art: BTreeMap<usize, clock_art::Art>,
     card_art: BTreeMap<usize, card_art::Art>,
     snark_art: BTreeMap<usize, snark_art::Art>,
+    boojum_art: BTreeMap<usize, boojum_art::Art>,
     magma_art: BTreeMap<usize, magma_art::Art>,
     wildlife_art: BTreeMap<usize, wildlife_art::Art>,
     magma_fire: Option<crate::particles::Attached>,
@@ -1980,6 +2027,7 @@ impl Npcs {
         if let Some(g) = &self.garden { g.validate(s.garden.as_ref())?; }
         self.card_art.clear();
         self.snark_art.clear();
+        self.boojum_art.clear();
         self.burrow_art.clear();
         self.magma_art.clear();
         self.wildlife_art.clear();
@@ -2209,6 +2257,7 @@ impl Npcs {
                 color: vec3(1., 0.7, 0.2),
                 radius: 170.,
                 only_models: false,
+                additive: false,
                 flare: false,
             })
             .chain(
@@ -2225,6 +2274,7 @@ impl Npcs {
                                 color: vec3(0.25, 0., 0.),
                                 radius: 50.,
                                 only_models: false,
+                                additive: false,
                                 flare: false,
                             }]
                         }
@@ -2236,6 +2286,7 @@ impl Npcs {
                                 color: vec3(1., 0.2, 0.2),
                                 radius: 150.,
                                 only_models: false,
+                                additive: false,
                                 flare: false,
                             })
                             .collect::<Vec<_>>(),
@@ -2247,6 +2298,7 @@ impl Npcs {
                                 color: vec3(1., 0.45, 0.1),
                                 radius: 120.,
                                 only_models: false,
+                                additive: false,
                                 flare: false,
                             })
                             .collect(),
@@ -2273,6 +2325,7 @@ impl Npcs {
                     color: vec3(1., 0.2, 0.2),
                     radius: 100.,
                     only_models: false,
+                    additive: false,
                     flare: false,
                 })
             }))
@@ -2343,6 +2396,11 @@ impl Npcs {
             }
         }
         let mut residents = BTreeMap::new();
+        let graph = assets
+            .read(&format!("maps/{name}.pth"))
+            .ok()
+            .and_then(|b| crate::duchess::parse_pth(&b))
+            .map(std::sync::Arc::new);
         if !preview {
             for (id, spawn) in spawns.iter().enumerate() {
                 if !spawn.hidden
@@ -2350,7 +2408,10 @@ impl Npcs {
                     && !crate::levels::serving(name, entry)
                         .any(|r| (r.owns_npc)(&spawn.name, &spawn.model))
                 {
-                    if let Some(p) = resident::Resident::new(spawn, map, name)? {
+                    if let Some(mut p) = resident::Resident::new(spawn, map, name)? {
+                        if let resident::Body::Magma(g) = &mut p.body {
+                            g.graph = graph.clone();
+                        }
                         residents.insert(id, p);
                     }
                 }
@@ -2491,6 +2552,7 @@ impl Npcs {
             clock_ambushes: clock_spawns::ambushes(map, name)?,
             card_art: BTreeMap::new(),
             snark_art: BTreeMap::new(),
+            boojum_art: BTreeMap::new(),
             burrow_art: BTreeMap::new(),
             magma_art: BTreeMap::new(),
             wildlife_art: BTreeMap::new(),
@@ -2499,7 +2561,12 @@ impl Npcs {
             } else {
                 None
             },
-            snark_props: snark_art::Projectiles::load(assets, &actors, &specs)?,
+            snark_props: {
+                if actors.iter().any(|a| a.spawn.model == "c_boojum") {
+                    crate::boojum::Fx::install(assets, &specs)?;
+                }
+                snark_art::Projectiles::load(assets, &actors, &specs)?
+            },
             card_props: card_art::Projectiles::load(assets, &actors, &specs)?,
             clock_art: BTreeMap::new(),
             clock_prop: if actors.iter().any(|a| a.clock.is_some()) {
@@ -3113,6 +3180,14 @@ impl Npcs {
             })
             .collect()
     }
+    /// Magma Man hand-tag floor decals queued by this tick's steps.
+    pub fn take_puddles(&mut self) -> Vec<Vec3> {
+        self.actors
+            .iter_mut()
+            .filter_map(|a| a.resident.as_mut())
+            .flat_map(|r| r.take_puddles())
+            .collect()
+    }
     pub fn model_name(&self, id: usize) -> Option<&str> {
         self.actors.get(id).map(|a| a.spawn.model.as_str())
     }
@@ -3472,6 +3547,14 @@ impl Npcs {
             if let Some(p) = &actor.resident {
                 p.draw(model, fullbright, &self.material);
                 if p.active {
+                    if let resident::Body::Boojum(b) = &p.body {
+                        let art = self.boojum_art.entry(id).or_insert_with(|| {
+                            boojum_art::Art::new(model.own_effect.as_ref())
+                        });
+                        art.fire(b, &model.data, camera, atmosphere);
+                    }
+                }
+                if p.active {
                     if let resident::Body::Snark(g) = &p.body {
                         if let Some(art) = self.snark_art.get_mut(&id) {
                             art.smoke(g, &model.data, camera, atmosphere);
@@ -3479,9 +3562,25 @@ impl Npcs {
                     }
                 }
                 if p.active {
+                    if let (resident::Body::Ladybug(b), Some(splode)) = (&p.body, &model.splode) {
+                        for burst in &b.bursts {
+                            let mut effect = splode.fork();
+                            let at = burst.position;
+                            effect.draw(
+                                burst.age,
+                                1.,
+                                |_, _| Transform { translation: at, rotation: Quat::IDENTITY },
+                                |_, _, on| on,
+                                camera,
+                                atmosphere,
+                            );
+                        }
+                    }
+                }
+                if p.active {
                     if let resident::Body::Card(g) = &p.body {
                         if let Some(art) = self.card_art.get_mut(&id) {
-                            art.charge(g, &model.data, camera, atmosphere);
+                            art.charge(g, &model.data, camera, atmosphere, &self.attack_fx);
                         }
                     }
                 }
@@ -4396,6 +4495,9 @@ mod tests {
             entities,
             models: vec![],
             fogs: vec![],
+            lightgrid: Default::default(),
+            spherelights: Vec::new(),
+            spherelight_lists: Vec::new(),
             shaders: vec![],
             vertices: vec![],
             indices: vec![],
@@ -4404,6 +4506,7 @@ mod tests {
             world_surfaces: 0..0,
             planes: vec![],
             side_planes: vec![],
+            side_shaders: vec![],
             brushes: vec![],
             world_brushes: 0..0,
             world_min: Vec3::ZERO,

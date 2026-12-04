@@ -9,7 +9,19 @@ pub(super) struct Art {
     cat: Puppet,
     levers: Vec<crate::weapons::Prop>,
     machine: crate::weapons::Prop,
+    watch: crate::facial::Watch,
+    clockwork: Puppet,
+    children: BTreeMap<&'static str, Puppet>,
+    gears: Vec<crate::weapons::Prop>,
 }
+const CHILDREN: [&str; 6] = [
+    "c_insanechildnew",
+    "c_insanechild_brain",
+    "c_insanechild_vise",
+    "c_insanechild_spikes",
+    "c_insanechild_muzzle",
+    "c_insanechild_chase",
+];
 impl Art {
     pub fn load(a: &mut Assets) -> Result<Self> {
         let specs = crate::texture::read_materials(a)?;
@@ -51,6 +63,20 @@ impl Art {
                 .map(|n| crate::weapons::Prop::load_animation(a, "lever", n, &specs))
                 .collect::<Result<_>>()?,
             machine: crate::weapons::Prop::load_animation(a, "obj_door_machine01", "run", &specs)?,
+            watch: Default::default(),
+            clockwork: Puppet::load(a, "c_clockwork", &["idle"], &specs)?,
+            children: CHILDREN
+                .into_iter()
+                .map(|n| {
+                    Ok((
+                        n,
+                        Puppet::load(a, n, &["idle_reg_tick", "idle04", "idle03"], &specs)?,
+                    ))
+                })
+                .collect::<Result<_>>()?,
+            gears: (1..=8)
+                .map(|i| crate::weapons::Prop::load(a, &format!("gb_gear0{i}"), &specs))
+                .collect::<Result<_>>()?,
         })
     }
 }
@@ -90,10 +116,65 @@ impl LevelArt for Art {
             s.levers[3].map_or(0., |t| (s.age - t - 2.).max(0.)),
             true,
         );
+        if let (Some(m), Some(start)) = (o.live.as_ref(), s.machine) {
+            let t = s.age - start;
+            let place = |n: &str| {
+                let e = m.ents.get(n).filter(|e| e.visible)?;
+                let (p, r) = m.pose(n, t)?;
+                Some((e, Transform { translation: p, rotation: r }))
+            };
+            if let Some((_, at)) = place("child_clockwork") {
+                self.clockwork.atmosphere(atmo, camera);
+                self.clockwork.draw("idle", s.age, true, at, 1., bright);
+            }
+            if let Some((e, at)) = place("clock_child") {
+                let model = e.model.as_deref().unwrap_or("c_insanechildnew").to_owned();
+                if let Some(p) = self.children.get_mut(model.as_str()) {
+                    let (clip, since) = e
+                        .anim
+                        .clone()
+                        .unwrap_or_else(|| ("idle_reg_tick".to_owned(), 0.));
+                    p.atmosphere(atmo, camera);
+                    p.draw(&clip, (t - since).max(0.), true, at, e.scale, bright);
+                }
+            }
+            for (i, gear) in self.gears.iter_mut().enumerate() {
+                if let Some((e, at)) = place(&format!("finger_gear{}", i + 1)) {
+                    gear.draw(at, e.scale, bright);
+                }
+            }
+        }
         if let Some(at) = o.alice_pose() {
             let sc = s.scene.as_ref().unwrap();
             let walking = sc.kind == Kind::Hare
                 && ((1.5..4.).contains(&sc.time) || (16. ..18.).contains(&sc.time));
+            // Native `$fakeplayer.headwatch(...)` in hatter1_cinematics.scr: the pincher once she
+            // reaches the machine, the fake watch, then the dormouse and the hare during dialogue;
+            // the clock light in the gryphon scene.
+            let machine = |name: &str| {
+                let t = s.machine.map_or(0., |m| s.age - m);
+                o.live
+                    .as_ref()
+                    .and_then(|m| m.pose(name, t))
+                    .map(|(p, _)| p)
+                    .or_else(|| o.points.get(name).map(|p| p.translation))
+            };
+            let target = match sc.kind {
+                Kind::Hare if sc.time < 4. => None,
+                Kind::Hare if sc.time < 18. => machine("grabber_pincher1"),
+                Kind::Hare if sc.line < 8 => machine("fake_watch"),
+                Kind::Hare if sc.line < 10 => machine("mouse_actor1"),
+                Kind::Hare => machine("hare_actor1"),
+                Kind::Gryphon if sc.line >= 3 => machine("clock_light"),
+                _ => None,
+            };
+            let yaw = at.rotation.to_euler(EulerRot::ZYX).0;
+            let head = at.translation + Vec3::Z * 58.;
+            self.watch.update(
+                get_frame_time().min(0.1),
+                target.map(|p| Quat::from_rotation_z(-yaw) * (p - head)),
+            );
+            self.alice.watch(self.watch.clone());
             self.alice.atmosphere(atmo, camera);
             self.alice.draw(
                 if walking { "walk" } else { "idle_stand" },

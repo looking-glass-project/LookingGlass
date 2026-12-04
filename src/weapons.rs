@@ -1562,6 +1562,7 @@ impl Visuals {
                     150.
                 },
                 only_models: false,
+                additive: false,
                 flare: false,
             })
             .chain(
@@ -1585,6 +1586,7 @@ impl Visuals {
                                     250.
                                 },
                                 only_models: false,
+                                additive: false,
                                 flare: false,
                             }),
                     )
@@ -1597,6 +1599,7 @@ impl Visuals {
                                 color: vec3(1., 0.5, 0.) * (1. - (b.age - 0.1) / 0.5),
                                 radius: 300.,
                                 only_models: false,
+                                additive: false,
                                 flare: false,
                             }),
                     ),
@@ -1619,6 +1622,7 @@ impl Visuals {
                             500.
                         },
                         only_models: false,
+                        additive: false,
                         flare: false,
                     }),
             )
@@ -1627,6 +1631,7 @@ impl Visuals {
                 color: vec3(0.15, 0.15, 0.5),
                 radius: 200.,
                 only_models: false,
+                additive: false,
                 flare: false,
             }))
             .chain(
@@ -1639,6 +1644,7 @@ impl Visuals {
                         color: vec3(1., 1., 0.),
                         radius: 300.,
                         only_models: false,
+                        additive: false,
                         flare: false,
                     }),
             )
@@ -2254,6 +2260,7 @@ impl Visuals {
                 scale * self.view_scale,
                 self.ice.clock as f32,
                 self.eye,
+                false,
             );
         }
     }
@@ -2343,7 +2350,7 @@ impl Visuals {
     /// The ice wand an idle gesture carries keeps its always-on `ice_effect` mist emitter.
     pub fn attached_ice_mist(&mut self, pose: Transform, scale: f32, camera: Vec3) {
         self.ice_art
-            .held_mist(pose, scale, self.ice.clock as f32, camera);
+            .held_mist(pose, scale, self.ice.clock as f32, camera, true);
     }
     pub fn draw_effects(
         &mut self,

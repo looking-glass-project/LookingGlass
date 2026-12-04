@@ -3,13 +3,38 @@ use crate::collision::World;
 use crate::water::Immersion;
 #[cfg(test)]
 use macroquad::prelude::vec3;
-use macroquad::prelude::{Vec2, Vec3};
+use macroquad::prelude::{Quat, Vec2, Vec3};
 
 pub const EYE_HEIGHT: f32 = 48.;
 pub const FIXED_DT: f32 = 1. / 120.;
-// Brisk walk: about two authored strides per second (51.3-51.7 units each).
-pub const WALK_SPEED: f32 = 52.;
-pub const RUN_SPEED: f32 = 173.;
+// Native pm.speed (fgamex86.dll FUN_100bac50) is the gait clip's root travel
+// per second (Player+0x480, set in FUN_100aa020) times 1.25 on the ground, and
+// double that with the tea flag. Walk clip 51.7/s * 1.25; run measured at 219.
+// Strides are paced by actual travel, so feet follow these speeds.
+pub const WALK_SPEED: f32 = 64.6;
+pub const RUN_SPEED: f32 = 219.;
+/// Native run speeds measured in game: forward 219, backward 203, strafe 223.
+const BACK_RATIO: f32 = 203. / 219.;
+const STRAFE_RATIO: f32 = 223. / 219.;
+/// Walking: native pm.speed is the playing gait clip's root travel per second (FUN_100aa020).
+/// walk_back_*.ska travels 43.4/s against 51.7/s for walk_*.ska; strafing plays the forward clip.
+const WALK_BACK_RATIO: f32 = 43.4 / 51.7;
+/// Speed factor for travelling along `wish` while facing `view` (lock-strafe).
+fn direction_ratio(wish: Vec2, view: Vec2, run: bool) -> f32 {
+    let (back, strafe) = if run { (BACK_RATIO, STRAFE_RATIO) } else { (WALK_BACK_RATIO, 1.) };
+    if view.length_squared() < 0.5 || wish.length_squared() < 1e-8 {
+        return 1.;
+    }
+    let (v, w) = (view.normalize(), wish.normalize());
+    let (forward, side) = (w.dot(v), (w.x * v.y - w.y * v.x).abs());
+    let along = if forward >= 0. { forward } else { -forward * back };
+    let weight = forward.abs() + side;
+    if forward >= 0. {
+        (forward + side * strafe) / weight
+    } else {
+        (along + side * strafe) / weight
+    }
+}
 pub(crate) const STEP_HEIGHT: f32 = 18.;
 pub const GRAVITY: f32 = 800.;
 // Local Player jump event: half gravity in the ordinary, unpowered state.
@@ -36,6 +61,8 @@ pub const FLOAT_DEPTH: f32 = 44.;
 pub struct Controls {
     pub use_pressed: bool,
     pub wish: Vec2,
+    /// Unit view direction under lock-strafe (zero: unknown, no directional scaling).
+    pub view: Vec2,
     /// Full look-relative direction, used only in water.
     pub swim: Vec3,
     /// Held ascent/descent input; unlike jumping this is not edge-triggered.
@@ -65,6 +92,12 @@ pub struct Player {
     ledge_cooldown: f32,
     #[serde(skip)]
     pub tea: bool,
+    /// Standing on an ENV_SLIDING surface: the legs play `slide` and she cannot walk.
+    #[serde(skip)]
+    pub sliding: bool,
+    /// Alice's animated `tag_back` (position, rotation) from the latest character update.
+    #[serde(skip)]
+    pub back_tag: Option<(Vec3, Quat)>,
     #[serde(default)]
     pub breath: crate::water::Breath,
     #[serde(default)]
@@ -88,6 +121,10 @@ pub struct Player {
     /// An enemy has Alice (the original IS_GRABBED): she plays `held` and the camera goes top-down.
     #[serde(skip)]
     pub held: bool,
+    /// Seconds left of a SuckEnemy pull: ground friction and accelerate go native (6 / 10) so the
+    /// pull is not cancelled by the port's stiff 1800 braking.
+    #[serde(skip)]
+    pub pulled: f32,
     pub steam: bool,
     pub feet: Vec3,
     pub velocity: Vec3,
@@ -159,6 +196,8 @@ impl Player {
             ledge: None,
             ledge_cooldown: 0.,
             tea: false,
+            sliding: false,
+            back_tag: None,
             breath: Default::default(),
             rope: None,
             rope_cooldown: 0.,
@@ -169,6 +208,7 @@ impl Player {
             script_rope_length: None,
             script_facing: 0.,
             held: false,
+            pulled: 0.,
             steam: false,
             feet,
             velocity: Vec3::ZERO,
@@ -491,24 +531,34 @@ impl Player {
         let wish = input.wish.clamp_length_max(1.);
         let target = wish
             * if input.run { RUN_SPEED } else { WALK_SPEED }
+            * direction_ratio(wish, input.view, input.run)
             * if self.tea { 2. } else { 1. }
             * if self.immersion.level > 0 { 0.7 } else { 1. };
+        self.pulled = (self.pulled - FIXED_DT).max(0.);
         let mut horizontal = self.velocity.truncate();
+        let on_ice = self.grounded && world.on_ice(self.feet);
+        crate::hud::set_ice_debug(on_ice, self.grounded, horizontal.length());
         if self.knockback_time <= 0. && (self.grounded || wish.length_squared() > 0.) {
-            if self.grounded && world.on_ice(self.feet) {
-                // Icy Reception, measured from the PC game: friction drops speed by
-                // max(speed, ~51) * 0.255 per second and input accelerates at ~420/s.
+            let pulled = self.pulled > 0. && self.grounded;
+            if on_ice || pulled {
+                // Native Pmove on a SURF_SLICK floor (fgamex86 PM_Friction 0x100483d0 and
+                // PM_WalkMove 0x100499d0): friction 0.25 against 6 (stop speed 50, and under 1 the
+                // horizontal speed is zeroed), acceleration 2 against 10, and the Quake
+                // accelerate that only adds speed along the wish direction up to the wish speed.
                 let speed = horizontal.length();
-                if speed > 0. {
-                    let drop = speed.max(51.) * 0.255 * FIXED_DT;
+                if speed < 1. {
+                    horizontal = Vec2::ZERO;
+                } else {
+                    let drop = speed.max(50.) * if on_ice { 0.25 } else { 6. } * FIXED_DT;
                     horizontal *= (speed - drop).max(0.) / speed;
                 }
-                if wish.length_squared() > 0. {
-                    // PC game on ice: walk tops out at 64.3 and run at ~221, and the
-                    // acceleration scales with that top speed (~1.85/s: 116 walking, 420 running).
-                    let ice_target = target * if input.run { 221.5 / RUN_SPEED } else { 64.3 / WALK_SPEED };
-                    let acceleration = 1.85 * ice_target.length().max(64.3);
-                    horizontal += (ice_target - horizontal).clamp_length_max(acceleration * FIXED_DT);
+                let wish_speed = target.length();
+                if wish_speed > 0. {
+                    let wish_dir = target / wish_speed;
+                    let add = wish_speed - horizontal.dot(wish_dir);
+                    if add > 0. {
+                        horizontal += wish_dir * ((if on_ice { 2. } else { 10. }) * wish_speed * FIXED_DT).min(add);
+                    }
                 }
             } else {
                 let acceleration = if self.grounded { 1800. } else { 420. };
@@ -950,7 +1000,7 @@ mod tests {
     #[test]
     fn brisk_walking_speed_and_running_are_stable() {
         let world = floor();
-        for (run, fraction, expected) in [(false, 1., 52.), (false, 0.125, 6.5), (true, 1., 173.)]
+        for (run, fraction, expected) in [(false, 1., 64.6), (false, 0.125, 8.075), (true, 1., 219.)]
         {
             let mut p = Player::new(Vec3::Z * 0.04);
             let input = Controls {
@@ -968,6 +1018,30 @@ mod tests {
             assert!((p.velocity.x - expected).abs() < 0.001);
             assert!((p.feet.x - start.x - expected).abs() < 0.01);
             assert!(world.body_clear(p.feet) && p.grounded);
+        }
+    }
+    #[test]
+    fn lock_strafe_speeds_follow_native_forward_back_and_strafe() {
+        let world = floor();
+        for (wish, expected) in [(Vec2::X, 219.), (-Vec2::X, 203.), (Vec2::Y, 223.)] {
+            let mut p = Player::new(Vec3::Z * 0.04);
+            let input = Controls { wish, view: Vec2::X, run: true, ..Default::default() };
+            for _ in 0..240 {
+                p.tick(&world, input);
+            }
+            assert!((p.velocity.truncate().length() - expected).abs() < 0.01, "{wish}");
+        }
+    }
+    #[test]
+    fn walking_backward_follows_the_native_walk_back_clip_rate() {
+        let world = floor();
+        for (wish, expected) in [(Vec2::X, 64.6), (-Vec2::X, 64.6 * 43.4 / 51.7), (Vec2::Y, 64.6)] {
+            let mut p = Player::new(Vec3::Z * 0.04);
+            let input = Controls { wish, view: Vec2::X, run: false, ..Default::default() };
+            for _ in 0..240 {
+                p.tick(&world, input);
+            }
+            assert!((p.velocity.truncate().length() - expected).abs() < 0.01, "{wish}");
         }
     }
     #[test]
@@ -1031,7 +1105,7 @@ mod tests {
             assert_eq!(stats.sanity() < 100., damaging);
             if damaging {
                 assert!((880.0..910.0).contains(&p.landing_speed));
-                assert!((45.0..55.0).contains(&stats.sanity()));
+                assert_eq!(stats.sanity(), 95.);
             }
         }
     }

@@ -117,6 +117,10 @@ pub struct Preferences {
     pub console_hud: bool,
     /// Show a frames-per-second counter in the top-left corner.
     pub show_fps: bool,
+    /// With the counter on, also show draws, vertices and the world/actors/fx/light split.
+    pub fps_detail: bool,
+    /// With Detailed on, show every profiler row (input/scene/actor stages, effects, hitches).
+    pub fps_debug: bool,
     /// Draw a dark plate behind the FPS counter.
     pub fps_plate: bool,
 }
@@ -141,6 +145,8 @@ impl Default for Preferences {
             msaa: 1,
             console_hud: false,
             show_fps: false,
+            fps_detail: false,
+            fps_debug: false,
             fps_plate: false,
         }
     }

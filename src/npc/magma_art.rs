@@ -71,14 +71,17 @@ impl Model {
             return;
         }
         let time = g.sample_time(&self.data);
-        let pose = self.data.clips[g.clip()].sample(time, g.loops());
+        // Animation frames are parent-relative; skinning needs the chained world pose.
+        let pose = self
+            .data
+            .skeleton
+            .global_pose(&self.data.clips[g.clip()].sample(time, g.loops()));
         let skins = self.magma_skins.as_ref().unwrap();
-        // aaron.shader: each skin's last stage is `alphaGen fromEntity`, the crust of
-        // the next cooler form. The entity alpha is the cooling progress within the
-        // current form (0 = molten orange, 1 = fully crusted); the base and lava
-        // stages stay opaque. Feeding 1 here buried the hot body under grey crust.
-        let within = (g.cooling - 6. * g.form as f32) / 6.;
-        let passes: &[(usize, f32)] = &[(g.form.min(2) as usize, if g.form >= 2 { 1. } else { within.clamp(0., 1.) })];
+        // aaron.shader: each skin's last stage is `alphaGen fromEntity`, the crust of the
+        // next cooler form. The native think owns both the skin flag (+skin1/+skin2) and
+        // the entity alpha (+0x1bc) and updates them on its own schedule, so draw exactly
+        // what it left rather than deriving them from the stage.
+        let passes: &[(usize, f32)] = &[(g.skin_index() as usize, g.alpha)];
         for &(skin_form, alpha) in passes {
             let mut original = Vec::new();
             let mut removed = Vec::new();

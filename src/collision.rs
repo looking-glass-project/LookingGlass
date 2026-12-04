@@ -9,6 +9,18 @@ use macroquad::prelude::{Quat, Vec3};
 
 pub const SKIN: f32 = 0.03125;
 pub const PLAYER_HALF: Vec3 = Vec3::new(15., 15., 28.);
+/// Shader surface flag SURF_SLICK (Q3 `surfaceFlags & 2`), carried in the BSP shader record.
+const SURF_SLICK: i32 = 0x2;
+/// Floor shaders that slide. The BSP flags only mark some of them (garden4's start floor is
+/// `iceground1_1shbp01` with no 0x2 bit yet slides in the PC game), so the ice floor shaders
+/// count as well until the native source of that behaviour is found.
+fn is_slick_shader(shader: &crate::bsp::Shader) -> bool {
+    let name = shader.name.rsplit('/').next().unwrap_or("");
+    shader.flags & SURF_SLICK != 0
+        || name.starts_with("iceground")
+        || name.starts_with("ice_")
+        || name.starts_with("ice2_")
+}
 pub const PLAYER_CENTER: Vec3 = Vec3::new(0., 0., 28.);
 // Solid plus player-clip. Water, triggers, and monster-only clips are not solid.
 const PLAYER_MASK: i32 = 1 | 0x10000;
@@ -192,6 +204,8 @@ pub struct Collider {
     hulls: std::sync::Arc<Vec<Hull>>,
     bounds: Option<Bounds>,
     lazy: Option<std::sync::Arc<model_shape::Placed>>,
+    /// An upward-facing side of this inline model carries SURF_SLICK (scripted ice platforms).
+    slick: bool,
 }
 /// A brush-entity or moving liquid volume, published by a level controller each frame.
 /// `contents` carries the liquid bits (`LIQUID_MASK`); the volume may move between frames.
@@ -261,6 +275,7 @@ impl Collider {
             hulls: std::sync::Arc::new(hulls),
             bounds,
             lazy: None,
+            slick: false,
         }
     }
     pub fn triangles(triangles: &[[Vec3; 3]], origin: Vec3, rotation: Quat) -> Self {
@@ -289,6 +304,7 @@ impl Collider {
             .get(index)
             .ok_or_else(|| anyhow::anyhow!("Invalid inline model {index}"))?;
         let mut hulls = Vec::new();
+        let mut slick = false;
         for i in model.brushes.clone() {
             let brush = &map.brushes[i];
             if solids_only && map.shaders[brush.shader].contents & PLAYER_MASK == 0 {
@@ -299,8 +315,14 @@ impl Collider {
                 .map(|&p| map.planes[p])
                 .collect::<Vec<_>>();
             hulls.push(Hull::transformed(&planes, origin, rotation)?);
+            slick |= brush.sides.clone().any(|i| {
+                map.planes[map.side_planes[i]].normal.z >= 0.7
+                    && is_slick_shader(&map.shaders[map.side_shaders[i]])
+            });
         }
-        Ok(Self::from_hulls(hulls))
+        let mut collider = Self::from_hulls(hulls);
+        collider.slick = slick;
+        Ok(collider)
     }
     pub fn trace(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
         let mut out = Trace::default();
@@ -449,8 +471,17 @@ pub struct World {
     dynamic: Vec<Collider>,
     settled_supports: Vec<Collider>,
     weapon_obstacles: Vec<(usize, Collider)>,
-    /// Upward-facing icy floor triangles (shader name contains "ice"); walking on them slides.
-    ice: Vec<[Vec3; 3]>,
+    /// Live actor bodies. Only Alice's own movement (`body_trace`) is blocked by them: native
+    /// actors trace with a mask that excludes bodies, Alice's includes them.
+    bodies: Vec<Collider>,
+    /// Collidable geometry whose shader carries SURF_SLICK (0x2): the native ground trace's
+    /// surface flag, which makes the player's floor slippery.
+    slick: Vec<Hull>,
+    /// Cleared on maps without ice physics, so stray flags never change Alice's footing.
+    slick_enabled: bool,
+    /// Brushes with a SURF_SKY (0x4) side: the native entity sun test asks whether the ray toward
+    /// the sun first ends on a sky surface (alice.exe FUN_004a37a0).
+    sky: Vec<Hull>,
     camera_obstacles: Vec<Collider>,
     liquids: Vec<(i32, Hull)>,
     dynamic_liquids: Vec<Liquid>,
@@ -466,12 +497,29 @@ impl World {
     pub fn from_bsp(map: &Bsp) -> Result<Self> {
         Self::from_bsp_mask(map, PLAYER_MASK)
     }
+    /// Static world for native entity light rays: contents mask 1 (solid) only, no player clips
+    /// (alice.exe FUN_004a48d0 / FUN_004a37a0 call the trace with mask 1).
+    pub fn light_world(map: &Bsp) -> Result<Self> {
+        Self::from_bsp_mask(map, 1)
+    }
+    /// Point trace for entity lighting: the fraction reached and whether the nearest surface hit is
+    /// a sky surface.
+    pub fn light_ray(&self, start: Vec3, end: Vec3) -> (f32, bool) {
+        let all = self.ledge_trace(start, end, Vec3::ZERO);
+        let mut sky = Trace::default();
+        for hull in &self.sky {
+            clip_hull(hull, start, end, Vec3::ZERO, &mut sky);
+        }
+        (all.fraction, sky.fraction < 1. && sky.fraction <= all.fraction + 0.0001)
+    }
     /// Scripted actors use solid and monster-clip, not Alice's player-only clips.
     pub fn actor_world(map: &Bsp) -> Result<Self> {
         Self::from_bsp_mask(map, 1 | 0x20000)
     }
     fn from_bsp_mask(map: &Bsp, mask: i32) -> Result<Self> {
         let mut hulls = Vec::new();
+        let mut slick = Vec::new();
+        let mut sky = Vec::new();
         let mut liquids = Vec::new();
         for index in map.world_brushes.clone() {
             let brush = &map.brushes[index];
@@ -513,6 +561,18 @@ impl World {
                 liquids.push((contents & LIQUID_MASK, hull.clone()));
             }
             if contents & mask != 0 {
+                // The native ground trace reports the flags of the brush side it lands on, so an
+                // upward-facing side whose own shader is slick makes the brush slick.
+                let slick_floor = brush.sides.clone().any(|i| {
+                    map.planes[map.side_planes[i]].normal.z >= 0.7
+                        && is_slick_shader(&map.shaders[map.side_shaders[i]])
+                });
+                if slick_floor {
+                    slick.push(hull.clone());
+                }
+                if brush.sides.clone().any(|i| map.shaders[map.side_shaders[i]].flags & 0x4 != 0) {
+                    sky.push(hull.clone());
+                }
                 hulls.push(hull);
             }
         }
@@ -530,26 +590,10 @@ impl World {
                     v[t[1] as usize].position,
                     v[t[2] as usize].position,
                 ) {
+                    if is_slick_shader(shader) {
+                        slick.push(hull.clone());
+                    }
                     hulls.push(hull);
-                }
-            }
-        }
-        let mut ice = Vec::new();
-        for index in map.world_surfaces.clone() {
-            let surface = &map.surfaces[index];
-            let name = map.shaders[surface.shader].name.to_ascii_lowercase();
-            // Whole words only: "device", "notice" or "slice" textures are not frozen floors.
-            let frozen = name
-                .split(|c: char| !c.is_ascii_alphabetic())
-                .any(|w| w.starts_with("iceground") || w.starts_with("snow"));
-            if !frozen {
-                continue;
-            }
-            let (v, i) = map.triangulate(surface);
-            for t in i.chunks_exact(3) {
-                let (a, b, c) = (v[t[0] as usize].position, v[t[1] as usize].position, v[t[2] as usize].position);
-                if (b - a).cross(c - a).normalize_or_zero().z.abs() > 0.7 {
-                    ice.push([a, b, c]);
                 }
             }
         }
@@ -563,11 +607,14 @@ impl World {
             ))
         };
         Ok(Self {
-            traversal: crate::traversal::Traversal::load(map)?,
+            traversal: if mask == 1 { Default::default() } else { crate::traversal::Traversal::load(map)? },
             dynamic: Vec::new(),
             settled_supports: Vec::new(),
             weapon_obstacles: Vec::new(),
-            ice,
+            bodies: Vec::new(),
+            slick,
+            slick_enabled: true,
+            sky,
             camera_obstacles: Vec::new(),
             liquids,
             dynamic_liquids: Vec::new(),
@@ -580,13 +627,41 @@ impl World {
         })
     }
 
-    /// Whether ground here is slippery. The original treats Icy Reception's whole frozen
-    /// cavern as slick, rock and snow floors beside the ice included, so any map that
-    /// contains an ice floor is slippery everywhere.
-    pub fn on_ice(&self, _feet: Vec3) -> bool {
-        // Only maps that really contain an ice/snow floor (whole-word texture match, so lava
-        // "alicelava" never counts), and then everywhere: rock beside the ice is slick too.
-        !self.ice.is_empty()
+    /// Drop all slick floors: only Icy Reception and the centipede slide tunnels use them.
+    pub fn clear_slick(&mut self) {
+        self.slick.clear();
+        self.slick_enabled = false;
+    }
+    /// Whether the ground under Alice's feet is slick. The native ground trace records the
+    /// surface flags it lands on (Entity::CheckGround) and SURF_SLICK (0x2) on the shader makes
+    /// the floor slippery: the Icy Reception ice, ice walls, and the bone and rock beside them.
+    /// Scripted inline models (the reflective ice platforms) count through their own flag.
+    pub fn on_ice(&self, feet: Vec3) -> bool {
+        if !self.slick_enabled {
+            return false;
+        }
+        let moving = self.dynamic.iter().any(|c| c.slick);
+        if self.slick.is_empty() && !moving {
+            return false;
+        }
+        let start = feet + PLAYER_CENTER + Vec3::Z * 1.;
+        let end = feet + PLAYER_CENTER - Vec3::Z * 6.;
+        let mut slick = Trace::default();
+        for hull in &self.slick {
+            clip_hull(hull, start, end, PLAYER_HALF, &mut slick);
+        }
+        for c in self.dynamic.iter().filter(|c| c.slick) {
+            let t = c.trace(start, end, PLAYER_HALF);
+            if t.fraction < slick.fraction && !t.start_solid {
+                slick = t;
+            }
+        }
+        if slick.fraction >= 1. || slick.normal.z < 0.7 {
+            return false;
+        }
+        // A non-slick floor that is hit at least as soon wins, as the first plane hit would.
+        let all = self.ledge_trace(start, end, PLAYER_HALF);
+        slick.fraction <= all.fraction + 0.0001
     }
     /// Trace a box centre from start to end. Zero extents give a point trace.
     pub fn sweep(&self, start: Vec3, end: Vec3, half: Vec3) -> Trace {
@@ -672,6 +747,7 @@ impl World {
         self.traversal.actor_pushes.clone_from(&other.traversal.actor_pushes);
         self.settled_supports.clone_from(&other.settled_supports);
         self.weapon_obstacles.clone_from(&other.weapon_obstacles);
+        self.bodies.clone_from(&other.bodies);
         self.dynamic_liquids.clone_from(&other.dynamic_liquids);
     }
     pub fn dynamic_clone(&self) -> Vec<Collider> {
@@ -717,8 +793,30 @@ impl World {
     pub fn liquid_count(&self) -> usize {
         self.liquids.len()
     }
+    /// Publish the live actor bodies that block Alice (each frame, by the owning level).
+    pub fn set_bodies(&mut self, bodies: Vec<crate::combat::Target>) {
+        self.bodies = bodies
+            .into_iter()
+            .map(|t| {
+                Collider::from_hulls(Self::fixture(&[(t.center - t.half, t.center + t.half)]).hulls)
+            })
+            .collect();
+    }
     pub fn body_trace(&self, feet: Vec3, end: Vec3) -> Trace {
-        self.sweep(feet + PLAYER_CENTER, end + PLAYER_CENTER, PLAYER_HALF)
+        let (start, end) = (feet + PLAYER_CENTER, end + PLAYER_CENTER);
+        let mut result = self.sweep(start, end, PLAYER_HALF);
+        for body in &self.bodies {
+            // An actor that walked into Alice must not trap her: she may leave it.
+            if body.trace(start, start, PLAYER_HALF).start_solid {
+                continue;
+            }
+            let t = body.trace(start, end, PLAYER_HALF);
+            if t.fraction < result.fraction {
+                result.fraction = t.fraction;
+                result.normal = t.normal;
+            }
+        }
+        result
     }
     pub fn body_clear(&self, feet: Vec3) -> bool {
         !self.body_trace(feet, feet).start_solid
@@ -822,7 +920,10 @@ impl World {
             dynamic: Vec::new(),
             settled_supports: Vec::new(),
             weapon_obstacles: Vec::new(),
-            ice: Vec::new(),
+            bodies: Vec::new(),
+            slick: Vec::new(),
+            slick_enabled: true,
+            sky: Vec::new(),
             camera_obstacles: Vec::new(),
             liquids: Vec::new(),
             dynamic_liquids: Vec::new(),
@@ -964,6 +1065,24 @@ fn triangle_hull(a: Vec3, b: Vec3, c: Vec3) -> Option<Hull> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn actor_bodies_block_alice_but_never_trap_her() {
+        use super::*;
+        let mut w = World::fixture(&[(vec3(-500., -500., -10.), vec3(500., 500., 0.))]);
+        let body = crate::combat::Target {
+            id: 1,
+            center: vec3(100., 0., 32.),
+            half: vec3(24., 24., 32.),
+        };
+        w.set_bodies(vec![body]);
+        let t = w.body_trace(Vec3::ZERO, vec3(200., 0., 0.));
+        assert!(t.fraction < 0.5, "Alice walked through a piece: {}", t.fraction);
+        // Overlapping already: she can walk out.
+        let t = w.body_trace(vec3(100., 0., 0.), vec3(200., 0., 0.));
+        assert!(t.fraction >= 1.);
+        // Actor sweeps are unaffected.
+        assert!(w.sweep(Vec3::Z * 30., vec3(200., 0., 30.), vec3(16., 16., 16.)).fraction >= 1.);
+    }
     #[test]
     fn trigger_probe_is_inside_a_brush_in_a_disconnected_volume() {
         let world = super::World::fixture(&[

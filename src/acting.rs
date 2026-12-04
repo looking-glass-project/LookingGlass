@@ -23,7 +23,7 @@ pub const IDLE_FAMILIES: [&str; 11] = [
     "idle_base_01_play",
     "idle_base_01_play",
 ];
-const EXTRA: [&str; 10] = [
+const EXTRA: [&str; 17] = [
     "ready_2_base01",
     "idle_base_01",
     "talk_01",
@@ -34,6 +34,13 @@ const EXTRA: [&str; 10] = [
     "talk_gnomes_02",
     "talk_gnomes_03",
     "pain_front",
+    "pain_left",
+    "pain_right",
+    "pain_water1",
+    "pain_water2",
+    "pain_strong_left",
+    "pain_strong_right",
+    "pain_knockdown",
 ];
 
 type Commands = crate::animation_events::Model;
@@ -64,8 +71,15 @@ pub struct Acting {
     dialogue: Option<String>,
     health: Option<f32>,
     hurt: bool,
+    /// Size of the latest health loss, the attacker's direction in Alice's frame (x forward,
+    /// y left) and whether she is in water, for the native PAIN state choice.
+    drop: f32,
+    attacker: Option<Vec2>,
+    water: bool,
     /// Pose and scale of an ice wand carried by an idle gesture, for its mist emitter.
     pub mount: Option<(Transform, f32)>,
+    /// Root travel (x forward, y left) from idle clip frames passed since the last take.
+    travel: Vec3,
 }
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct State {
@@ -126,7 +140,11 @@ impl Acting {
             dialogue: None,
             health: None,
             hurt: false,
+            drop: 0.,
+            attacker: None,
+            water: false,
             mount: None,
+            travel: Vec3::ZERO,
         })
     }
     pub fn restore(&mut self, state: &State) -> Result<()> {
@@ -158,10 +176,53 @@ impl Acting {
         self.cues.clear();
     }
     pub fn health(&mut self, health: f32) {
-        if self.health.is_some_and(|old| health > 0. && health < old) {
+        if let Some(old) = self.health.filter(|old| health > 0. && health < *old) {
             self.hurt = true;
+            self.drop = old - health;
         }
         self.health = Some(health);
+    }
+    pub fn hurt_pending(&self) -> bool {
+        self.hurt
+    }
+    /// Where the latest hit came from (Alice's frame: x forward, y left) and her immersion.
+    pub fn hit_context(&mut self, attacker: Option<Vec2>, water: bool) {
+        if attacker.is_some() {
+            self.attacker = attacker;
+        }
+        self.water = water;
+    }
+    /// Native alice_torso.st PAIN: SMALL_PAIN picks pain_water/front/right/left by
+    /// PAIN_DIRECTION (rear uses pain_front); BIG_PAIN (damage >= PAIN_THRESHOLD 23) picks
+    /// pain_knockdown (half of frontal hits), pain_strong_right/left, else pain_front.
+    fn pain_clip(&self) -> &'static str {
+        let side = self.attacker.map(|a| {
+            if a.y.abs() < a.x.abs() {
+                0
+            } else if a.y > 0. {
+                1
+            } else {
+                -1
+            }
+        });
+        let front = self.attacker.is_some_and(|a| a.x > 0. && a.y.abs() < a.x);
+        let odd = self.state.cycle % 2 == 1;
+        if self.drop >= 23. {
+            return match side {
+                Some(1) => "pain_strong_right",
+                Some(-1) => "pain_strong_left",
+                _ if front && odd => "pain_knockdown",
+                _ => "pain_front",
+            };
+        }
+        if self.water {
+            return if odd { "pain_water2" } else { "pain_water1" };
+        }
+        match side {
+            Some(1) => "pain_right",
+            Some(-1) => "pain_left",
+            _ => "pain_front",
+        }
     }
     pub fn dialogue(&mut self, story: &crate::story::Story) {
         self.dialogue = story
@@ -208,10 +269,13 @@ impl Acting {
                 .state
                 .current
                 .as_ref()
-                .is_none_or(|p| p.clip != "pain_front")
+                .is_none_or(|p| !p.clip.starts_with("pain_"))
             {
-                self.start("pain_front".into());
+                let clip = self.pain_clip();
+                self.state.cycle = self.state.cycle.wrapping_add(1);
+                self.start(clip.into());
             }
+            self.attacker = None;
         } else if let Some(name) = self.dialogue.clone().filter(|_| idle) {
             self.state.idle = 0.;
             if self.state.current.as_ref().is_none_or(|p| p.clip != name) {
@@ -228,7 +292,7 @@ impl Acting {
                 .state
                 .current
                 .as_ref()
-                .is_none_or(|p| p.clip != "pain_front")
+                .is_none_or(|p| !p.clip.starts_with("pain_"))
             {
                 self.state.current = None;
             }
@@ -238,7 +302,7 @@ impl Acting {
             self.state.idle += dt;
             if before < 25. && self.state.idle >= 25. {
                 self.start("ready_2_base01".into());
-            } else if self.state.idle >= 40. {
+            } else if self.state.idle >= 40. && self.loop_ended(before) {
                 let choices: Vec<_> = self
                     .clips
                     .keys()
@@ -257,6 +321,17 @@ impl Acting {
             let clip = &self.clips[&play.clip];
             let before = play.time;
             play.time = (play.time + dt).min(clip.animation.duration());
+            // Native applies an idle clip's per-frame delta to the player's origin (the
+            // gesture steps Alice about 30 units and back) and the camera inherits it.
+            if play.clip == "ready_2_base01" || IDLE_FAMILIES.iter().any(|p| numbered(&play.clip, p)) {
+                let frames = &clip.animation.frames;
+                let ft = clip.animation.frame_time;
+                let from = ((before / ft).floor() as usize).min(frames.len());
+                let to = ((play.time / ft).floor() as usize).min(frames.len());
+                for f in frames.get(from..to.max(from)).unwrap_or(&[]) {
+                    self.travel += f.delta;
+                }
+            }
             self.cues.extend(self.sounds.between(
                 &play.clip,
                 Span {
@@ -272,6 +347,16 @@ impl Acting {
                 self.state.current = None;
             }
         }
+    }
+    /// Native STAND_IDLE leaves for STAND_IDLE_PLAY on `STATETIME_LEGS 15` and `ANIMDONE_LEGS`:
+    /// the gesture can only begin when an `idle_base_01` cycle has just finished.
+    fn loop_ended(&self, before: f32) -> bool {
+        let Some(base) = self.clips.get("idle_base_01") else {
+            return true;
+        };
+        let length = base.animation.duration();
+        length <= 0.
+            || ((before - 25.) / length).floor() != ((self.state.idle - 25.) / length).floor()
     }
     pub fn apply(&self, pose: &mut [Transform], upper: &[bool], idle: bool) {
         let (name, time, looping) = if let Some(play) = &self.state.current {
@@ -293,13 +378,17 @@ impl Acting {
         // Native: STAND_IDLE_PLAY hands over to STAND_IDLE, which plays idle_base_01 from frame
         // zero. Ease the gesture out into that pose rather than the walk-idle base, or the legs
         // and body pop when the loop begins.
+        let gesture = name != "ready_2_base01";
         let rest = (!looping && self.state.idle >= 25. && idle)
             .then(|| self.clips.get("idle_base_01"))
             .flatten()
             .map(|c| c.animation.sample(0., true));
         for (i, sample) in clip.sample(time, looping).into_iter().enumerate() {
             if idle || upper[i] {
+                // A gesture leaves and returns to STAND_IDLE's idle_base_01, so it fades in from
+                // that pose too; only the first ready_2_base01 starts from the gameplay pose.
                 let base = match &rest {
+                    Some(rest) if gesture => rest[i],
                     Some(rest) => pose[i].blend(rest[i], 1. - fade_out),
                     None => pose[i],
                 };
@@ -319,9 +408,13 @@ impl Acting {
     }
     /// Native `IDLE_CAMERA` (alice_torso.st, `camera frontright`) runs while the legs play
     /// `STAND_IDLE_PLAY`: here the long idle loop or any idle gesture, but never talk or pain.
+    /// Root travel accumulated from idle clip deltas, in Alice's frame (x forward, y left).
+    pub fn take_travel(&mut self) -> Vec3 {
+        std::mem::take(&mut self.travel)
+    }
     pub fn camera_idle(&self) -> bool {
         match &self.state.current {
-            Some(p) => !p.clip.starts_with("talk_") && p.clip != "pain_front",
+            Some(p) => !p.clip.starts_with("talk_") && !p.clip.starts_with("pain_"),
             None => self.state.idle >= 25.,
         }
     }
@@ -458,7 +551,7 @@ mod tests {
             )
         })
         .collect();
-        Acting { clips, commands: Commands::parse("animations { mallet_idle1 test.ska { server { 2 hideweapon 1 2 attachmodel toy.tik tag_hand } } }").unwrap(), props: BTreeMap::new(), sounds: Sounds::default(), cues: vec![], state: State::default(), dialogue: None, health: None, hurt: false, mount: None }
+        Acting { clips, commands: Commands::parse("animations { mallet_idle1 test.ska { server { 2 hideweapon 1 2 attachmodel toy.tik tag_hand } } }").unwrap(), props: BTreeMap::new(), sounds: Sounds::default(), cues: vec![], state: State::default(), dialogue: None, health: None, hurt: false, drop: 0., attacker: None, water: false, mount: None, travel: Vec3::ZERO }
     }
     #[test]
     fn fidgets_pause_restore_and_cancel_on_attack_movement_or_equipment_change() {

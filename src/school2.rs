@@ -1223,6 +1223,8 @@ impl Art {
                 "c_boojum",
                 &[
                     "fly",
+                    "idle_base",
+                    "idle_to_fly",
                     "attack_scream",
                     "pain1",
                     "death_part01",

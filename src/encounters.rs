@@ -233,6 +233,14 @@ impl Encounters {
             hit: attack.frame_time * 5.,
             pain: clip("pain1")?.duration(),
             death: clip("death_1")?.duration(),
+            settle: 0.,
+            ready: 0.,
+            cock: 0.,
+            pain2: 0.,
+            attack2: 0.,
+            hit2: 0.,
+            ready_hit: 0.,
+            ready_damage: 0.,
         };
         Ok(Self {
             identities,
@@ -435,13 +443,13 @@ pub struct Art {
 mod coop_tests {
     use super::*;
     fn cast() -> Encounters {
-        let timing = Timing { sever: None, alert: 0.3, attack: 0.8, hit: 0.4, pain: 0.3, death: 1. };
+        let timing = Timing { sever: None, alert: 0.3, attack: 0.8, hit: 0.4, pain: 0.3, death: 1., settle: 0., ready: 0., cock: 0., pain2: 0., attack2: 0., hit2: 0., ready_hit: 0., ready_damage: 0. };
         Encounters {
             identities: vec![crate::entity::Id(7)],
             actors: vec![Actor { enabled: true, name: "guard".into(), active: false,
                 enemy: Enemy::Guard(Guard::new(vec3(0., 0., 0.04), 0., 1.)) }],
             activated: BTreeSet::new(), club: timing, diamond: timing,
-            boojum: boojum::Timing { frame: 0.05, attack: 1., pain: 0.3, death: 1. }, ladybug: None,
+            boojum: boojum::Timing { frame: 0.05, attack: 1., pain: 0.3, death: 1., fly: 1., start: 1., mouth: [Vec3::ZERO; 7], mouth_rot: [Quat::IDENTITY; 7] }, ladybug: None,
         }
     }
     #[test]
@@ -492,6 +500,8 @@ impl Art {
                 "c_boojum",
                 &[
                     "fly",
+                    "idle_base",
+                    "idle_to_fly",
                     "attack_scream",
                     "pain1",
                     "death_part01",

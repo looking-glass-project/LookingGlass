@@ -21,6 +21,9 @@ pub(super) struct Portal {
     target: Option<RenderTarget>,
     material: Material,
     ready: bool,
+    /// The target holds a finished view, and the previous frame reused it instead of redrawing.
+    rendered: bool,
+    reused_last: bool,
     pupil: Option<Pupil>,
     mirror: bool,
     cat: Option<crate::npc::Puppet>,
@@ -287,6 +290,8 @@ pub(super) fn load(
                 target: None,
                 material,
                 ready: false,
+                rendered: false,
+                reused_last: false,
                 pupil, mirror, extra: vec![], hide: vec![],
             });
         }
@@ -316,9 +321,58 @@ impl Portal {
             .iter()
             .map(|p| matrix * (origin + rotation * *p).extend(1.))
             .collect();
-        !(0..3).any(|axis| {
-            points.iter().all(|p| p[axis] < -p.w) || points.iter().all(|p| p[axis] > p.w)
-        })
+        // Clip the aperture polygon against the view volume: a large aperture whose corners fall
+        // outside different planes can still miss the screen entirely.
+        let mut poly = points;
+        for (axis, sign) in [(0, 1.), (0, -1.), (1, 1.), (1, -1.), (2, 1.), (2, -1.)] {
+            let dist = |p: &Vec4| p.w - sign * p[axis];
+            let mut out = Vec::with_capacity(poly.len() + 2);
+            for i in 0..poly.len() {
+                let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+                let (da, db) = (dist(&a), dist(&b));
+                if da >= 0. {
+                    out.push(a);
+                }
+                if (da >= 0.) != (db >= 0.) {
+                    out.push(a + (b - a) * (da / (da - db)));
+                }
+            }
+            poly = out;
+            if poly.is_empty() {
+                return false;
+            }
+        }
+        true
+    }
+    /// True when the aperture cannot be seen: it projects to a few pixels, or world geometry blocks
+    /// the line from the camera to its centre, corners and edge midpoints. A visible portal costs a
+    /// full second scene pass, so this skips the ones the frustum test alone lets through.
+    fn hidden_by_world(&self, world: &World, camera: &Camera3D, origin: Vec3, rotation: Quat) -> bool {
+        let matrix = camera.matrix();
+        let world_points: Vec<Vec3> = self.local.iter().map(|p| origin + rotation * *p).collect();
+        let (mut lo, mut hi) = (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY));
+        let mut behind = false;
+        for p in &world_points {
+            let v = matrix * p.extend(1.);
+            if v.w <= 1e-3 {
+                behind = true;
+                break;
+            }
+            let s = vec2(v.x / v.w * 0.5 * screen_width(), v.y / v.w * 0.5 * screen_height());
+            lo = lo.min(s);
+            hi = hi.max(s);
+        }
+        if !behind && hi.x - lo.x < 6. && hi.y - lo.y < 6. {
+            return true;
+        }
+        let normal = rotation * self.normal;
+        let center = origin + rotation * self.center;
+        let mut samples = vec![center];
+        for (i, p) in world_points.iter().enumerate() {
+            samples.push(*p);
+            samples.push((*p + world_points[(i + 1) % world_points.len()]) * 0.5);
+        }
+        samples.iter().all(|p| world.sweep_geometry(camera.position, *p + normal * 2., Vec3::ZERO).fraction < 1.)
     }
     pub(super) fn draw(&mut self, camera: Vec3, transforms: &[(usize, Vec3, Quat)]) {
         if !self.ready {
@@ -406,6 +460,17 @@ impl Scene {
             if !portal.visible(camera, origin, rotation) {
                 continue;
             }
+            if portal.hidden_by_world(&self.world, camera, origin, rotation) {
+                continue;
+            }
+            // A visible portal costs a second scene pass. Over budget (under about 45 FPS), redraw it
+            // every other frame and show the previous view in between.
+            if portal.rendered && !portal.reused_last && get_frame_time() > 0.022 {
+                portal.reused_last = true;
+                portal.ready = true;
+                continue;
+            }
+            portal.reused_last = false;
             let aspect = camera.aspect.unwrap_or(screen_width() / screen_height());
             let width = screen_width().min(1024.) as u32;
             let height = (width as f32 / aspect).round().max(1.) as u32;
@@ -496,6 +561,7 @@ impl Scene {
             gl_use_default_material();
             set_camera(camera);
             portal.ready = true;
+            portal.rendered = true;
         }
         self.camera_portals = portals;
     }

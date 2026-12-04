@@ -735,12 +735,11 @@ pub async fn native(assets: &mut Assets, mode: &str) -> Result<()> {
                 Body::Magma(g) => {
                     use crate::magma::Phase;
                     g.yaw = yaw;
-                    g.form = match pose {
+                    g.set_form(match pose {
                         "rock" | "rock-attack" | "rock-death" | "bash" => 2,
                         "cooling" => 1,
                         _ => 0,
-                    };
-                    g.cooling = g.form as f32 * 6.;
+                    });
                     g.set(match pose {
                         "attack" => Phase::Punch,
                         "rock-attack" => Phase::Rock,

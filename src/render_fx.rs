@@ -32,6 +32,8 @@ pub struct Pass {
     pub model: bool,
     pub appearance: Appearance,
     pub filter_fade: f32,
+    /// Additive blending is order independent, so runs of it may be regrouped by style.
+    pub additive: bool,
 }
 struct Group {
     passes: Vec<Pass>,
@@ -77,6 +79,17 @@ pub fn projection() -> Option<Mat4> {
 /// including reflected cameras with an oblique aperture plane.
 pub(crate) fn set_projection(matrix: Mat4) {
     FRAME.with(|f| f.borrow_mut().projection = Some(matrix));
+}
+/// Conservative view test for a bounding sphere against the frame's projection; true when
+/// no projection is set (fixtures, tools).
+pub fn sphere_visible(center: Vec3, radius: f32) -> bool {
+    let Some(m) = projection() else { return true };
+    let c = m * center.extend(1.);
+    if c.w < -radius {
+        return false;
+    }
+    let margin = radius * m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(1.);
+    c.x.abs() <= c.w + margin && c.y.abs() <= c.w + margin
 }
 pub fn projected_error(center: Vec3, radius: f32, error: f32) -> f32 {
     FRAME.with(|f| {
@@ -138,10 +151,25 @@ fn same_style(a: &Pass, b: &Pass) -> bool {
 fn outside(points: [Vec4; 3]) -> bool {
     (0..3).any(|axis| points.iter().all(|p| p[axis] < -p.w) || points.iter().all(|p| p[axis] > p.w))
 }
+type AppliedKey = (usize, bool, bool, f32, f32, Vec4, f32, bool, Appearance, f32);
+thread_local! {
+    /// Uniform state last written by `finish`; consecutive runs on one material that differ only
+    /// by texture skip the ~15 redundant uniform writes.
+    static APPLIED: RefCell<std::collections::HashMap<usize, AppliedKey>> = RefCell::new(std::collections::HashMap::new());
+}
 fn draw_pass(p: &Pass, indices: Option<&[u16]>) {
+    let key: AppliedKey = (
+        Rc::as_ptr(&p.material) as usize, p.lit, p.clamp, p.cutout, p.cutout_reference, p.gain,
+        p.fog, p.model, p.appearance, p.filter_fade,
+    );
+    // Uniforms live on the material, so the last state written is tracked per material: groups with
+    // several layers alternate materials and used to rewrite everything on every draw.
+    let unchanged = APPLIED.with(|a| a.borrow_mut().insert(key.0, key) == Some(key));
     FRAME.with(|f| {
         let f = f.borrow();
         let m = &p.material;
+        let uniform_span = crate::frame_profile::span("fxr_uniform");
+        if !unchanged {
         f.atmosphere.apply(m, f.camera);
         m.set_uniform("Fullbright", if f.fullbright { 1_f32 } else { 0. });
         m.set_uniform("Lit", if p.lit { 1_f32 } else { 0. });
@@ -162,6 +190,9 @@ fn draw_pass(p: &Pass, indices: Option<&[u16]>) {
             ),
         );
         crate::lighting::apply(m, p.model, !f.fullbright && p.lit);
+        }
+        drop(uniform_span);
+        let _geom = crate::frame_profile::span("fxr_geom");
         gl_use_material(m);
         if let Some(indices) = indices {
             // Interleaved surfaces can contribute just one triangle per run.
@@ -185,9 +216,11 @@ pub fn submit(passes: Vec<Pass>, transparent: bool) {
         return;
     }
     if !transparent {
+        APPLIED.with(|a| a.borrow_mut().clear());
         for p in &passes {
             draw_pass(p, None);
         }
+        APPLIED.with(|a| a.borrow_mut().clear());
         FRAME.with(|f| {
             f.borrow_mut()
                 .retained
@@ -207,6 +240,8 @@ pub fn submit(passes: Vec<Pass>, transparent: bool) {
     });
 }
 pub fn finish() -> (usize, usize) {
+    let _span = crate::frame_profile::span("fx_finish");
+    APPLIED.with(|a| a.borrow_mut().clear());
     let (groups, camera, direction, dropped, projection) = FRAME.with(|f| {
         let mut f = f.borrow_mut();
         (
@@ -217,19 +252,24 @@ pub fn finish() -> (usize, usize) {
             f.projection,
         )
     });
+    let sort_span = crate::frame_profile::span("fx_sort");
     // Sorting triangles rather than whole objects fixes effects on opposite sides
     // of one water surface. All layers of a triangle stay in authored order.
     let mut order = Vec::new();
     for (g, group) in groups.iter().enumerate() {
         let mesh = &group.passes[0].mesh;
+        // Project each vertex once; triangles share most of them.
+        let clip: Vec<Vec4> = projection.map_or_else(Vec::new, |m| {
+            mesh.vertices.iter().map(|v| m * v.position.extend(1.)).collect()
+        });
         for (t, triangle) in mesh.indices.chunks_exact(3).enumerate() {
-            if projection.is_some_and(|m| {
-                outside([
-                    m * mesh.vertices[triangle[0] as usize].position.extend(1.),
-                    m * mesh.vertices[triangle[1] as usize].position.extend(1.),
-                    m * mesh.vertices[triangle[2] as usize].position.extend(1.),
+            if projection.is_some()
+                && outside([
+                    clip[triangle[0] as usize],
+                    clip[triangle[1] as usize],
+                    clip[triangle[2] as usize],
                 ])
-            }) {
+            {
                 continue;
             }
             let center = triangle
@@ -240,10 +280,41 @@ pub fn finish() -> (usize, usize) {
             order.push(((center - camera).dot(direction), g, t));
         }
     }
-    order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    // Additive triangles commute, so inside a stretch of them sharing no other blend, draw
+    // calls are regrouped by material and texture (stable, so depth order survives per style).
+    {
+        let additive = |g: usize| groups[g].passes.len() == 1 && groups[g].passes[0].additive;
+        let key = |g: usize| {
+            let p = &groups[g].passes[0];
+            (Rc::as_ptr(&p.material) as usize, p.mesh.texture.as_ref().map_or(0, |t| {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                t.raw_miniquad_id().hash(&mut h);
+                h.finish()
+            }))
+        };
+        let mut start = 0;
+        while start < order.len() {
+            if !additive(order[start].1) {
+                start += 1;
+                continue;
+            }
+            let mut end = start + 1;
+            while end < order.len() && additive(order[end].1) {
+                end += 1;
+            }
+            order[start..end].sort_by_cached_key(|o| key(o.1));
+            start = end;
+        }
+    }
+    drop(sort_span);
+    let mut run_count = 0usize;
+    let runs_span = crate::frame_profile::span("fx_runs");
     crate::render::depth_read_only(|| {
         let mut start = 0;
         while start < order.len() {
+            run_count += 1;
             let group = order[start].1;
             let mut end = start + 1;
             let passes = &groups[group].passes;
@@ -283,6 +354,7 @@ pub fn finish() -> (usize, usize) {
                         model: p.model,
                         appearance: p.appearance,
                         filter_fade: p.filter_fade,
+                        additive: p.additive,
                     },
                     None,
                 );
@@ -302,8 +374,13 @@ pub fn finish() -> (usize, usize) {
             start = end;
         }
     });
-    unsafe {
-        get_internal_gl().flush();
+    drop(runs_span);
+    crate::hud::set_fx(order.len(), groups.len(), run_count);
+    {
+        let _flush = crate::frame_profile::span("fx_flush");
+        unsafe {
+            get_internal_gl().flush();
+        }
     }
     FRAME.with(|f| {
         let mut f = f.borrow_mut();
@@ -372,6 +449,7 @@ fn pass_at(
         model,
         appearance,
         filter_fade: 0.,
+        additive: matches!(stage.blend, Blend::Add | Blend::AlphaAdd | Blend::ColorAdd),
     })
 }
 pub fn effect(mesh: &Mesh, blend: Blend) {
@@ -519,8 +597,12 @@ pub fn register(
     }
     if layers.is_empty() {
         layers.push(Layer {
+            // A tik skin with no shader script gets the engine's default model shader: one stage,
+            // rgbGen lightingDiffuse (native shader table: models/alice/body, skull, ... all
+            // have stage rgbGen 10), so the actor light colours it.
             stage: Stage {
                 alpha_test: 4,
+                lighting_diffuse: true,
                 ..Default::default()
             },
             textures: vec![base.clone()],
@@ -627,6 +709,9 @@ fn skin_timed(mesh: &Mesh, clock: Option<f32>, alpha: f32) {
         for v in &mut copy.vertices {
             let n = v.normal.truncate().normalize_or_zero();
             v.uv = layer.stage.view_uv(v.uv, v.position, n, camera, time);
+            if !layer.stage.lighting_diffuse {
+                v.color[..3].fill(255);
+            }
             v.color[3] = (255.
                 * alpha
                 * layer
@@ -643,7 +728,14 @@ fn skin_timed(mesh: &Mesh, clock: Option<f32>, alpha: f32) {
             stage.depth_write = false;
             stage.depth_equal = false;
         }
-        if let Ok(mut p) = pass_at(copy, &stage, true, !stage.identity, appearance, time) {
+        if let Ok(mut p) = pass_at(
+            copy,
+            &stage,
+            true,
+            stage.lighting_diffuse,
+            appearance,
+            time,
+        ) {
             // Multiplicative layers ignore source alpha. Fade their colour to
             // the blend's neutral value so a hidden ghost leaves no silhouette.
             p.filter_fade = match stage.blend {
@@ -842,6 +934,7 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
         color: vec3(0.4, 0., 0.),
         radius: 10.,
         only_models: false,
+        additive: false,
         flare: false,
     }];
     crate::lighting::fixture_lights(lights);
@@ -881,6 +974,7 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
             color: vec3(0.4, 0., 0.),
             radius: 10.,
             only_models: true,
+            additive: false,
             flare: false,
         }]);
         clear_background(BLACK);

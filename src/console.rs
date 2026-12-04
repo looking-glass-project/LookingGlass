@@ -24,6 +24,7 @@ const COMMANDS: &[&str] = &[
     "give",
     "itemlist",
     "cheshire",
+    "drugfade",
     "fullbright",
     "quit",
 ];
@@ -48,6 +49,7 @@ pub enum Command {
     Give(String),
     Items,
     Cheshire,
+    DrugFade,
     Fullbright,
     Quit,
 }
@@ -87,6 +89,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
         ["give", item] => give_name(item).map(Command::Give),
         ["itemlist"] => Ok(Command::Items),
         ["cheshire"] => Ok(Command::Cheshire),
+        ["drugfade"] => Ok(Command::DrugFade),
         ["fullbright"] => Ok(Command::Fullbright),
         ["quit"] => Ok(Command::Quit),
         _ => Err("Unknown command or arguments. Type help for supported commands.".into()),
@@ -129,6 +132,25 @@ pub struct Console {
     history_at: Option<usize>,
     draft: String,
     scroll: usize,
+    /// Opened with the controller combo: a d-pad command picker replaces the text line.
+    pub pad_mode: bool,
+    pad: Vec<(String, Vec<Entry>, usize)>,
+}
+#[derive(Clone)]
+enum Action {
+    Run(String),
+    Menu(Vec<Entry>),
+}
+#[derive(Clone)]
+struct Entry {
+    label: String,
+    action: Action,
+}
+fn run(label: &str, line: &str) -> Entry {
+    Entry { label: label.into(), action: Action::Run(line.into()) }
+}
+fn menu(label: &str, entries: Vec<Entry>) -> Entry {
+    Entry { label: label.into(), action: Action::Menu(entries) }
 }
 impl Console {
     pub fn new() -> Self {
@@ -153,6 +175,68 @@ impl Console {
     pub fn clear(&mut self) {
         self.lines.clear();
         self.scroll = 0;
+    }
+    /// Builds the controller command menu (L3 + R3 + R1). Console commands only; nothing new runs.
+    pub fn open_pad(&mut self, maps: &[String], items: &[String]) {
+        self.pad_mode = true;
+        let health = [10., 25., 50., 100., 250., 1000.].map(|v: f32| run(&format!("{v}"), &format!("health {v}")));
+        let mut give = vec![run("all", "give all"), run("weapons", "give weapons"), run("health", "give health"), run("will", "give will")];
+        give.extend(items.iter().map(|i| run(i, &format!("give {i}"))));
+        let map = maps.iter().map(|m| run(m, &format!("map {m}"))).collect();
+        let root = vec![
+            run("God mode", "god"),
+            run("Noclip", "noclip"),
+            run("No target", "notarget"),
+            run("Wuss mode", "wuss"),
+            run("Fullbright", "fullbright"),
+            run("DrugFade (poison effect)", "drugfade"),
+            run("Summon Cheshire", "cheshire"),
+            menu("Set health >", health.to_vec()),
+            menu("Give >", give),
+            menu("Map >", map),
+            menu("Camera >", vec![run("First person", "cg_cameradist -45"), run("Third person", "cg_cameradist 128")]),
+            run("Quick save", "save"),
+            run("Quick load", "load"),
+            run("Restart level", "restart"),
+            run("Status / position", "status"),
+        ];
+        self.pad = vec![("Console".into(), root, 0)];
+    }
+    /// Circle: leave a submenu. Returns false at the top level (the caller then closes the console).
+    pub fn pad_back(&mut self) -> bool {
+        if self.pad_mode && self.pad.len() > 1 {
+            self.pad.pop();
+            true
+        } else {
+            false
+        }
+    }
+    pub fn pad_input(&mut self, input: &crate::input::Input) -> Option<Result<Command, String>> {
+        let Some((_, entries, at)) = self.pad.last_mut() else { return None };
+        let n = entries.len();
+        if input.ui(KeyCode::Up) {
+            *at = (*at + n - 1) % n;
+        }
+        if input.ui(KeyCode::Down) {
+            *at = (*at + 1) % n;
+        }
+        if input.ui(KeyCode::Left) {
+            *at = at.saturating_sub(8);
+        }
+        if input.ui(KeyCode::Right) {
+            *at = (*at + 8).min(n - 1);
+        }
+        if !input.ui(KeyCode::Enter) {
+            return None;
+        }
+        let entry = entries[*at].clone();
+        match entry.action {
+            Action::Menu(sub) => {
+                self.pad.push((entry.label.trim_end_matches(" >").into(), sub, 0));
+                None
+            }
+            Action::Run(line) => self.run_line(line),
+        }
     }
     fn insert(&mut self, c: char) {
         if (c.is_ascii_graphic() || c == ' ') && self.input.len() < 256 && c != '`' && c != '~' {
@@ -182,6 +266,9 @@ impl Console {
         self.cursor = 0;
         self.history_at = None;
         self.draft.clear();
+        self.run_line(line)
+    }
+    fn run_line(&mut self, line: String) -> Option<Result<Command, String>> {
         if line.trim().is_empty() {
             return None;
         }
@@ -256,6 +343,27 @@ impl Console {
             None
         }
     }
+    fn draw_pad(&self, ui: &crate::ui::Ui, width: f32, height: f32) {
+        let ink = Color::from_hex(0xe8ddc8);
+        let gold = Color::from_hex(0xc6ab79);
+        let Some((title, entries, at)) = self.pad.last() else { return };
+        let path = self.pad.iter().map(|(t, _, _)| t.as_str()).collect::<Vec<_>>().join(" / ");
+        let hint = if self.pad.len() > 1 { "Circle back" } else { "Circle close" };
+        ui.courier.left(&format!("{path}   D-pad move   Cross select   {hint}"), 18., 26., 18., gold);
+        let _ = title;
+        let rows = (((height - 90.) / 22.).max(1.)) as usize;
+        let first = at.saturating_sub(rows / 2).min(entries.len().saturating_sub(rows));
+        for (i, e) in entries.iter().enumerate().skip(first).take(rows) {
+            let y = 52. + (i - first) as f32 * 22.;
+            if i == *at {
+                draw_rectangle(12., y - 17., width - 24., 22., Color::new(0.78, 0.67, 0.47, 0.28));
+            }
+            ui.courier.left(&e.label, 24., y, 18., if i == *at { Color::from_hex(0xffffff) } else { ink });
+        }
+        if let Some(last) = self.lines.back() {
+            ui.courier.left(&last.chars().take(((width - 40.) / 10.) as usize).collect::<String>(), 18., height - 14., 16., gold);
+        }
+    }
     pub fn draw(&self, ui: &crate::ui::Ui) {
         if !self.open {
             return;
@@ -265,6 +373,10 @@ impl Console {
         let font = 18;
         let ink = Color::from_hex(0xe8ddc8);
         ui.tile(Rect::new(0., 0., width, height));
+        if self.pad_mode {
+            self.draw_pad(ui, width, height);
+            return;
+        }
         ui.courier.left(
             "Console   ~ / Esc to close",
             18.,

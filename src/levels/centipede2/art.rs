@@ -101,16 +101,22 @@ impl LevelArt for Art {
         for larva in &b.larvae {
             let pose = Transform {
                 translation: larva.feet,
-                rotation: Quat::from_rotation_z(larva.yaw),
+                rotation: match larva.anchor {
+                    Some((_, r)) if larva.phase == crate::burrow::Phase::Suck => r,
+                    _ => Quat::from_rotation_z(larva.yaw),
+                },
             };
-            self.actors.get_mut("c_larva").unwrap().draw(
-                larva.clip(),
-                larva.sample_time(&o.data),
-                larva.loops(),
-                pose,
-                larva.visual_scale(&o.data),
-                bright,
-            );
+            let actor = self.actors.get_mut("c_larva").unwrap();
+            crate::lighting::without_lights_near(larva.feet + Vec3::Z * 10., 1., || {
+                actor.draw(
+                    larva.clip(),
+                    larva.sample_time(&o.data),
+                    larva.loops(),
+                    pose,
+                    larva.visual_scale(&o.data),
+                    bright,
+                );
+            });
         }
         if let Some((clip, time, looping, pose, scale)) = o.alice_performance() {
             self.actors

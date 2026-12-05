@@ -700,6 +700,27 @@ impl Player {
         self.immersion = Immersion::sample(world, self.feet);
         record_debug(world, self);
     }
+    /// Move a grounded body by an idle gesture's root step (Alice's frame deltas, horizontal).
+    /// The step follows the ground plane and the body settles back onto walkable floor below it,
+    /// as a walking pmove does. A bare horizontal step left the feet floating over a downhill
+    /// floor by more than the 0.25 ground probe (an idle frame delta is about 1.5 units), so the
+    /// next tick saw air and the gesture was cut. Returns the displacement applied.
+    pub fn gesture_step(&mut self, world: &World, step: Vec3) -> Vec3 {
+        let start = self.feet;
+        // The walking slide, exactly as the controller moves a grounded body: it follows the
+        // ground plane and rubs along walls.
+        let (mut feet, _, _) = slide_bumped(world, start, step / FIXED_DT, FIXED_DT, true, Some(self.ground_normal));
+        let down = crate::collision::prefer_floor(|| world.body_trace(feet, feet - Vec3::Z * STEP_DOWN));
+        if !down.start_solid
+            && down.fraction < 1.
+            && walkable(world, feet - Vec3::Z * STEP_DOWN * down.fraction, down.normal)
+        {
+            feet -= Vec3::Z * STEP_DOWN * down.fraction;
+            self.ground_normal = down.normal;
+        }
+        self.feet = feet;
+        feet - start
+    }
     pub fn climbing(&self) -> bool {
         self.climb.is_some()
     }
@@ -1459,6 +1480,28 @@ mod tests {
             assert!(p.grounded);
         }
         assert!(p.feet.z < before.z - 15.);
+    }
+    #[test]
+    fn idle_gesture_steps_downhill_keep_the_body_grounded() {
+        let world = World::ramp_fixture();
+        let mut p = Player::new(vec3(0., 0., 8.));
+        for _ in 0..200 {
+            p.tick(&world, Controls { wish: Vec2::X, ..Default::default() });
+        }
+        for _ in 0..60 {
+            p.tick(&world, Controls::default());
+        }
+        assert!(p.grounded && p.feet.z > 20.);
+        // An idle frame delta of 1.5 units, downhill then back uphill, a tick apart.
+        for dir in [-1., 1.] {
+            for _ in 0..10 {
+                let moved = p.gesture_step(&world, vec3(1.5 * dir, 0., 0.));
+                assert!(moved.truncate().length() > 1.0, "moved {moved:?} dir {dir} feet {:?} n {:?}", p.feet, p.ground_normal);
+                p.tick(&world, Controls::default());
+                assert!(p.grounded, "gesture step left the floor at {:?}", p.feet);
+                assert!(world.body_clear(p.feet));
+            }
+        }
     }
     #[test]
     fn two_wall_corner_does_not_oscillate_or_leak() {

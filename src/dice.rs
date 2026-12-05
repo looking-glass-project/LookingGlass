@@ -370,6 +370,65 @@ pub struct State {
     accumulator: f64,
     #[serde(default)]
     world_accumulator: f64,
+    #[serde(skip)]
+    quake: Quake,
+}
+/// The native earthquake globals (fgamex86 `_DAT_101cd57c` end time and `_DAT_101cd580` magnitude).
+/// FUN_1006d750 sets them from the `earthquake` tiki event: the magnitude is scaled by
+/// `1 - max(0, distance - 50) / radius` (nothing happens beyond the radius), the end is now plus the
+/// duration, and with the decay flag a 0.1 s timer takes `magnitude / (duration * 10)` off each tick
+/// (FUN_100681f0). While it runs, the per-frame player update (FUN_100b82e0) writes a random
+/// `damage_angles` of x, y = rand(-1, 1) * magnitude * 2 and z = rand(-1, 1) * magnitude * 3; cgamex86
+/// subtracts it from the view angles before rebuilding the view axes (checked live: pitch, yaw, roll).
+#[derive(Clone, Debug, Default)]
+struct Quake {
+    mag: f32,
+    left: f32,
+    reduce: f32,
+    tick: f32,
+    clock: f32,
+    kick: Vec3,
+}
+impl Quake {
+    fn start(&mut self, mag: f32, duration: f32, radius: Option<f32>, decay: bool, distance: f32) {
+        let mut mag = mag;
+        if let Some(radius) = radius {
+            let gap = (distance - 50.).max(0.);
+            if radius < gap {
+                return;
+            }
+            mag *= 1. - gap / radius;
+        }
+        self.mag = mag;
+        self.left = duration;
+        self.reduce = if decay && duration > 0. { mag / (duration * 10.) } else { 0. };
+        self.tick = 0.;
+    }
+    fn step(&mut self, seed: &mut u32) {
+        if self.left <= 0. {
+            return;
+        }
+        self.left -= STEP;
+        self.tick += STEP;
+        while self.tick >= 0.1 {
+            self.tick -= 0.1;
+            self.mag = (self.mag - self.reduce).max(0.);
+        }
+        // The kick is rewritten every 20 Hz server frame.
+        self.clock += STEP;
+        if self.clock >= 0.05 || self.kick == Vec3::ZERO {
+            self.clock = 0.;
+            let mut roll = || {
+                *seed = seed.wrapping_mul(214013).wrapping_add(2531011);
+                ((*seed >> 16) & 0x7fff) as f32 / 32768.
+            };
+            self.kick = vec3(
+                (roll() * 2. - 1.) * self.mag * 2.,
+                (roll() * 2. - 1.) * self.mag * 2.,
+                (roll() * 2. - 1.) * self.mag * 3.,
+            );
+        }
+    }
 }
 fn no_regen() -> f32 {
     99.
@@ -397,6 +456,7 @@ impl Default for State {
             time: 0.,
             accumulator: 0.,
             world_accumulator: 0.,
+            quake: Quake::default(),
         }
     }
 }
@@ -434,6 +494,10 @@ pub fn tier(pips: &[u8]) -> usize {
 }
 impl State {
     /// Age of the hand reappearance burst, while it is still visible.
+    /// Camera angle kick in degrees (pitch, yaw, roll) while an earthquake runs.
+    pub fn view_kick(&self) -> Vec3 {
+        if self.quake.left > 0. { self.quake.kick } else { Vec3::ZERO }
+    }
     pub fn return_age(&self) -> Option<f32> {
         (0. ..1.9).contains(&self.regen).then_some(self.regen)
     }
@@ -692,6 +756,7 @@ impl State {
             }
         }
         if world_active {
+            self.quake.step(&mut self.seed);
             self.beams.retain_mut(|b| {
                 b.life -= STEP;
                 b.life > 0.
@@ -962,6 +1027,9 @@ impl State {
                         if let Some(&path) = SOUNDS.iter().find(|&&p| p == path) {
                             out.spatial_sounds.push((path, d.center()));
                         }
+                    }
+                    if let crate::animation_events::Command::Earthquake { magnitude, duration, radius, decay } = event {
+                        self.quake.start(*magnitude, *duration, *radius, *decay, d.feet.distance(eye));
                     }
                 }
             }
@@ -1979,6 +2047,41 @@ mod tests {
     }
     fn encoded(s: &State) -> serde_json::Value {
         serde_json::to_value(s).unwrap()
+    }
+    #[test]
+    fn earthquake_scales_by_distance_decays_and_stops_at_its_duration() {
+        let mut q = Quake::default();
+        // earthquake 0.5 1 2000 1 at 1050 units: 1 - 1000/2000 of the magnitude.
+        q.start(0.5, 1., Some(2000.), true, 1050.);
+        assert!((q.mag - 0.25).abs() < 1e-6 && (q.reduce - 0.025).abs() < 1e-6);
+        let mut seed = 1;
+        for _ in 0..60 {
+            q.step(&mut seed);
+            assert!(q.kick.x.abs() <= 0.5 + 1e-6 && q.kick.z.abs() <= 0.75 + 1e-6);
+        }
+        assert!(q.mag < 0.14 && q.left > 0.);
+        for _ in 0..62 {
+            q.step(&mut seed);
+        }
+        assert!(q.left <= 0.);
+        // Beyond the radius nothing starts.
+        let mut far = Quake::default();
+        far.start(1.5, 0.5, Some(2000.), true, 2100.);
+        assert!(far.left == 0.);
+    }
+    #[test]
+    fn king_tiki_earthquake_events_parse() {
+        let model = crate::animation_events::Model::parse(
+            "TIKI\nanimations\n{\nrun_attack1c a.ska\n{\nserver\n{\n1 melee 35 \"\" \"impale\" \"32 125 128\" 150 1\n1 earthquake 1.5 0.5 2000 1\n}\n}\n}\n",
+        )
+        .unwrap();
+        assert!(model.clips["run_attack1c"].iter().any(|e| e.command
+            == crate::animation_events::Command::Earthquake {
+                magnitude: 1.5,
+                duration: 0.5,
+                radius: Some(2000.),
+                decay: true
+            }));
     }
     #[test]
     fn watch_freezes_summons_and_their_bolts_but_thrown_dice_keep_rolling() {

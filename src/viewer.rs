@@ -3027,6 +3027,20 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
             .map_or(Vec3::ZERO, |p| p.quake_offset())
             + interactions.levels.iter().map(|s| s.ctl.quake_offset()).sum::<Vec3>();
         let (camera, target) = (view.eye + quake, view.target + quake);
+        // Demon king earthquake: cgamex86 subtracts the kick (degrees) from pitch, yaw and roll.
+        let kick = alice.view_kick();
+        let (target, kick_up) = if kick == Vec3::ZERO {
+            (target, Vec3::Z)
+        } else {
+            let forward = (target - camera).normalize_or_zero();
+            let right = forward.cross(Vec3::Z).normalize_or_zero();
+            let level = right.cross(forward);
+            let turned = Quat::from_axis_angle(Vec3::Z, (-kick.y).to_radians())
+                * Quat::from_axis_angle(right, kick.x.to_radians())
+                * forward;
+            let up = Quat::from_axis_angle(turned, (-kick.z).to_radians()) * level;
+            (camera + turned * (target - camera).length(), up)
+        };
         let show_alice = !interactions.level_hides_player() && if scripted_camera.is_some() {
             rage_scene.is_some_and(|(_, finished)| !finished)
                 || frozen_camera.is_some()
@@ -3072,7 +3086,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         let world_camera = Camera3D {
             position: camera,
             target,
-            up: pand_camera.map_or(Vec3::Z, |c| c.up),
+            up: pand_camera.map_or(kick_up, |c| c.up),
             fovy: drug.fovy(interactions
                 .beyond
                 .as_ref()

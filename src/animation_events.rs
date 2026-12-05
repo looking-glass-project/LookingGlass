@@ -39,6 +39,13 @@ pub enum Command {
         life: f32,
     },
     SwipeOff,
+    /// `earthquake <magnitude> <duration> [radius] [decay]` (server event, fgamex86 FUN_1006d750).
+    Earthquake {
+        magnitude: f32,
+        duration: f32,
+        radius: Option<f32>,
+        decay: bool,
+    },
     Gib {
         offset: [f32; 3],
         cap: String,
@@ -110,6 +117,7 @@ fn command_name(s: &str) -> bool {
             | "emitteron"
             | "emitteroff"
             | "spawngib"
+            | "earthquake"
     )
 }
 impl When {
@@ -230,6 +238,12 @@ impl Model {
                             life: number(5, 0.4).clamp(0.01, 5.),
                         },
                         "swipeoff" if client => Command::SwipeOff,
+                        "earthquake" if server => Command::Earthquake {
+                            magnitude: number(2, 0.),
+                            duration: number(3, 0.),
+                            radius: (!get(4).is_empty()).then(|| number(4, 0.)),
+                            decay: number(5, 0.) != 0.,
+                        },
                         "emitteron" | "emitteroff" if client => Command::Emitter {
                             name: get(2).into(),
                             enabled: get(1) == "emitteron",

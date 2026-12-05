@@ -1373,6 +1373,9 @@ impl Character {
     pub fn hit_ice(&mut self, hit: crate::combat::Hit) -> bool {
         self.visuals.hit_ice(hit)
     }
+    pub fn view_kick(&self) -> Vec3 {
+        self.visuals.view_kick()
+    }
     pub fn audio_loops(&self) -> Vec<crate::audio::LoopCue> {
         let (weapon, scale) = self.actions.equipment();
         // The idle gesture hides the held wand, so its restored hum yields to the gesture's own loop.

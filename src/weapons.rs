@@ -1294,6 +1294,10 @@ impl Visuals {
     }
     /// `wand_held`: the ice wand is the shown weapon (any scale), so its restored idle loop plays
     /// whenever no fire loop has replaced it (one TIKI loopsound slot per entity).
+    /// Demon king earthquake camera kick in degrees (pitch, yaw, roll).
+    pub fn view_kick(&self) -> Vec3 {
+        self.dice.view_kick()
+    }
     pub fn audio_loops(&self, wand_held: bool) -> Vec<crate::audio::LoopCue> {
         let ice_loop = self
             .ice

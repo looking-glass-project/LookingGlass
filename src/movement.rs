@@ -577,9 +577,21 @@ impl Player {
                         horizontal += wish_dir * ((if on_ice { 2. } else { 10. }) * wish_speed * FIXED_DT).min(add);
                     }
                 }
+            } else if self.grounded {
+                horizontal += (target - horizontal).clamp_length_max(1800. * FIXED_DT);
             } else {
-                let acceleration = if self.grounded { 1800. } else { 420. };
-                horizontal += (target - horizontal).clamp_length_max(acceleration * FIXED_DT);
+                // Native PM_AirMove (fgamex86 FUN_10048a40): the Quake accelerate (FUN_10048530)
+                // with acceleration 2.0 (float at 0x10163858). It only adds speed along the wish
+                // direction up to the wish speed, so existing momentum (a slope launch, a jump
+                // arc) is kept and cannot be steered or braked as on the ground.
+                let wish_speed = target.length();
+                if wish_speed > 0. {
+                    let wish_dir = target / wish_speed;
+                    let add = wish_speed - horizontal.dot(wish_dir);
+                    if add > 0. {
+                        horizontal += wish_dir * (2. * wish_speed * FIXED_DT).min(add);
+                    }
+                }
             }
         }
         self.velocity.x = horizontal.x;

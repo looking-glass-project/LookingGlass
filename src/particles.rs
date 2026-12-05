@@ -74,6 +74,8 @@ struct Spec {
     forward: f32,
     image: String,
     fade: bool,
+    /// `parentlink`: tempmodels move with the parent model (cgamex86 tempmodel help text).
+    parent_link: bool,
     fade_in: f32,
     alpha: f32,
     color: Vec3,
@@ -111,6 +113,7 @@ impl Default for Spec {
             forward: 0.,
             image: String::new(),
             fade: false,
+            parent_link: false,
             fade_in: 0.,
             alpha: 1.,
             color: Vec3::ONE,
@@ -236,6 +239,7 @@ fn parse(text: &str) -> Vec<Spec> {
             }
             "velocity" => s.forward = n(1).unwrap_or(0.),
             "fade" => s.fade = true,
+            "parentlink" => s.parent_link = true,
             "fadein" => s.fade_in = n(1).unwrap_or(0.).max(0.),
             "alpha" => s.alpha = n(1).unwrap_or(1.).clamp(0., 1.),
             "color" if t.len() >= 4 => {
@@ -1611,18 +1615,38 @@ impl Attached {
                     .remove(&key)
                     .unwrap_or_else(|| birth_pose(at, e.spec.tag.as_deref()));
                 self.births.insert(key, pose);
-                let offset = sampled(e.spec.offset, &mut seed)
+                let mut offset = sampled(e.spec.offset, &mut seed)
                     + pose.rotation * sampled(e.spec.axis_offset, &mut seed);
+                // `inwardsphere R`: born on a sphere of radius R, velocity x pointing at the centre.
+                let mut inward = None;
+                if let Some(radius) = e.spec.inward {
+                    let out = vec3(
+                        random(&mut seed) * 2. - 1.,
+                        random(&mut seed) * 2. - 1.,
+                        random(&mut seed) * 2. - 1.,
+                    )
+                    .normalize_or_zero();
+                    if out != Vec3::ZERO {
+                        offset += out * radius;
+                        inward = Some(Quat::from_rotation_arc(Vec3::X, -out));
+                    }
+                }
                 let random_velocity = sampled(e.spec.velocity, &mut seed);
-                let velocity = if e.spec.tag_velocity {
-                    pose.rotation * random_velocity
+                let velocity = if let Some(frame) = inward {
+                    frame * random_velocity + frame * Vec3::X * e.spec.forward
+                } else if e.spec.tag_velocity {
+                    pose.rotation * random_velocity + pose.rotation * Vec3::X * e.spec.forward
                 } else {
-                    random_velocity
-                } + pose.rotation * Vec3::X * e.spec.forward;
+                    random_velocity + pose.rotation * Vec3::X * e.spec.forward
+                };
                 let accel = sampled(e.spec.accel, &mut seed);
                 self.steam.puffs.push(Puff {
                     constraint_center: pose.translation + offset,
-                    position: pose.translation
+                    position: if e.spec.parent_link {
+                        birth_pose(age, e.spec.tag.as_deref()).translation
+                    } else {
+                        pose.translation
+                    }
                         + offset * scale
                         + (e.spec.min_velocity + velocity * scale) * elapsed
                         + accel * (0.5 * elapsed * elapsed),

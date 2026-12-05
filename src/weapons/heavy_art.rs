@@ -157,7 +157,8 @@ pub(super) struct Art {
 }
 /// fx_eyestaff_spiral.tik / prj_eyestaff_comet.tik: `impactmarkradius 300`.
 const MARK_RADIUS: f32 = 300.;
-/// Not read natively: Quake 3 cgame's MARK_TOTAL_TIME / MARK_FADE_TIME (10 s, last 1 s fades).
+/// cgamex86 CG_AddMarks (0x3001e540): a mark is freed 10000 ms after it is made and
+/// its alpha ramps down over the last 1000 ms.
 const MARK_LIFE: f32 = 10.;
 const MARK_FADE: f32 = 1.;
 const MAX_MARKS: usize = 32;
@@ -184,6 +185,9 @@ impl Art {
             );
         }
         let mut templates = vec![];
+        // Eye Staff sprites (meta.spr 16 px, meta_ring 32 px, fire9, rsmoke1) use the
+        // CE-verified engine sprite rule: half-extent = texture width / 2 * scale, scalerate
+        // adds to scale. This renderer's baseline assumes 64 px, so 16 px meta drew 4x too big.
         for (name, burst) in [
             ("fx_eyestaff_charge", false),
             ("fx_eyestaff_spiral", false),
@@ -202,18 +206,18 @@ impl Art {
                 } else {
                     Attached::load(a, name, specs)?
                 }
-                .with_context(|| format!("Missing {name} particles"))?,
+                .with_context(|| format!("Missing {name} particles"))
+                .map(|t| if name.contains("eyestaff") { t.engine_sprite_size() } else { t })?,
             );
         }
         templates[0].orient_velocity("spiral");
         templates[0].orient_velocity("pulsetest");
-        // fx_eyestaff_charge is drawn at its authored size and brightness: native
-        // shows a full sparkle cloud on the staff while charging.
         // fx_eyestaff_charge `splash` anim: `entry originspawn` of 200 meta
         // sprites when the beam ignites (posted 2.15 s after the attack starts).
         templates.push(
             Attached::load_clip_bursts(a, "fx_eyestaff_charge", Some("splash"), 0.05, specs)?
-                .context("Missing fx_eyestaff_charge splash burst")?,
+                .context("Missing fx_eyestaff_charge splash burst")?
+                .engine_sprite_size(),
         );
         templates[4].orient_velocity("burst0");
         templates[4].orient_velocity("burst1");
@@ -337,7 +341,8 @@ impl Art {
             }
             // fx_eyestaff_spiral idle frame 0: hardlinked `originspawn` of fx_wave,
             // scale 2 + 1.3/s, alpha 0.25 with a 0.5 s fade-in, 200 deg/s spin, life 4.
-            if p.kind == Kind::Spiral && age < 4. {
+            // `dietouch` ("die when they touch a solid", cgamex86): gone at impact.
+            if p.kind == Kind::Spiral && stop.is_none() && age < 4. {
                 let pose = p.trail.sample(age.min(p.age as f32), p.pose());
                 let pose = Transform {
                     rotation: pose.rotation * Quat::from_rotation_z((200. * age).to_radians()),

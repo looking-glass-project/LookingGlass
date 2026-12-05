@@ -832,7 +832,7 @@ fn slide(world: &World, mut position: Vec3, mut velocity: Vec3, dt: f32, walking
         // acts as a vertical wall (z zeroed and renormalised), so Alice is not carried up a
         // steep face and cannot ride its edge.
         if walking && hit.normal.z > 0. && hit.normal.z < ground_z() {
-            let flat = vec3(hit.normal.x, hit.normal.y, 0.).normalize_or_zero();
+            let flat = Vec3::new(hit.normal.x, hit.normal.y, 0.).normalize_or_zero();
             if flat != Vec3::ZERO {
                 hit.normal = flat;
             }

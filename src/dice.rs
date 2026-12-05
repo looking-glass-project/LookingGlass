@@ -1147,7 +1147,7 @@ impl State {
                                 life: 0.1,
                                 kind: d.kind,
                             });
-                        } else if gap <= if d.kind == 2 { 135. } else { 125. } && turn.abs() < 1.2 {
+                        } else if melee_reaches(d, ctx.world, data, t) {
                             let (damage, kick) = match (d.kind, d.phase) {
                                 (0, _) => (10., 20.),
                                 (1, _) => (5., 30.),
@@ -1268,6 +1268,35 @@ impl State {
             self.beams.drain(..self.beams.len() - 128);
         }
     }
+}
+/// Native `melee` event (fgamex86 FUN_10015440 -> FUN_100fe6e0, "MeleeAttack"). The event's vector
+/// argument is (half width, reach, box height). The segment starts at the named tag or the actor
+/// origin and runs `reach` along the tag axis or the facing, raised 50 units when untagged. The
+/// tiki's autoaim flag (every demon melee sets it) aims it at the enemy's origin with the same
+/// length. A world trace shortens it, then a box of +/-half width and -height..+height is swept
+/// along it and every body it touches is hit. Which struct holds the start origin (feet or
+/// centre) is not confirmed; the feet are used.
+fn melee_reaches(d: &Demon, world: &World, data: &Data, t: &Target) -> bool {
+    let (tag, width, reach, height) = match (d.kind, d.phase) {
+        (1, Phase::Melee) => ("tag_leftarm05", 32., 32., 32.),
+        (1, _) => ("", 32., 32., 32.),
+        (0, _) => ("", 32., 32., 32.),
+        _ => ("", 32., 125., 128.),
+    };
+    let (start, axis, lift) = if tag.is_empty() {
+        (d.feet, Quat::from_rotation_z(d.yaw) * Vec3::X, 50.)
+    } else {
+        let pose = data.tag(d, tag);
+        (pose.translation, pose.rotation * Vec3::X, 0.)
+    };
+    let length = (axis * reach + Vec3::Z * lift).length();
+    let aim = (t.center - Vec3::Z * t.half.z - start).normalize_or_zero();
+    let end = start + aim * length;
+    let hit = world.sweep(start, end, Vec3::ZERO);
+    let end = start.lerp(end, hit.fraction.clamp(0., 1.));
+    let mut half = t.half + vec3(width, width, height);
+    half.z = t.half.z + height;
+    combat::segment_box(start, end, t.center, half).is_some()
 }
 fn spawn(world: &World, at: Vec3, _kind: usize) -> Option<Vec3> {
     let half = vec3(32., 32., 40.);

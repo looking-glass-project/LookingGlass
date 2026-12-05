@@ -625,7 +625,7 @@ impl Player {
         }
         let start = self.feet;
         let velocity = self.velocity;
-        let (mut next, mut next_velocity, bumped) = slide_bumped(world, start, velocity, FIXED_DT, was_ground);
+        let (mut next, mut next_velocity, bumped) = slide_bumped(world, start, velocity, FIXED_DT, was_ground, was_ground.then_some(self.ground_normal));
         // Native PM_StepSlideMove (fgamex86 FUN_10048090): when the slide bumped, retry from 31
         // units higher with the original velocity and take that result unless it lands on a
         // steep floor; there is no "did it get further" comparison. The retry only runs when the
@@ -636,7 +636,7 @@ impl Player {
             if (next_velocity.z <= 0. || (below.fraction < 1. && below.normal.z >= 0.7))
                 && !world.body_trace(raised, raised).start_solid
             {
-                let (step, step_velocity, _) = slide_bumped(world, raised, velocity, FIXED_DT, true);
+                let (step, step_velocity, _) = slide_bumped(world, raised, velocity, FIXED_DT, true, Some(self.ground_normal));
                 let down = world.body_trace(step, step - Vec3::Z * STEP_UP);
                 if !down.start_solid && down.fraction < 1. && down.normal.z < ground_z() {
                     // Stepped onto a steep face: keep the first slide, never lower than the start.
@@ -866,11 +866,87 @@ fn vec3_z(mut v: Vec3, z: f32) -> Vec3 {
 }
 
 fn slide(world: &World, position: Vec3, velocity: Vec3, dt: f32, walking: bool) -> (Vec3, Vec3) {
-    let (p, v, _) = slide_bumped(world, position, velocity, dt, walking);
+    let (p, v, _) = slide_bumped(world, position, velocity, dt, walking, None);
     (p, v)
 }
+/// Native PM_ClipVelocity (fgamex86 FUN_100478c0) with the 1.001 overbounce (0x3f8020c5).
+fn clip_velocity(v: Vec3, n: Vec3) -> Vec3 {
+    let d = v.dot(n);
+    v - n * (if d < 0. { d * 1.001 } else { d / 1.001 })
+}
+/// Native PM_SlideMove plane loop (fgamex86 FUN_10047950) for a walking body: four bumps, the
+/// ground plane and the heading as the first planes, steep faces flattened to vertical walls,
+/// planes counted as blocking only when velocity runs into them faster than 0.1, and the
+/// two-plane crease and three-plane stop rules.
+fn native_slide(world: &World, mut position: Vec3, mut velocity: Vec3, dt: f32, ground: Option<Vec3>) -> (Vec3, Vec3, bool) {
+    let mut planes: Vec<Vec3> = Vec::new();
+    if let Some(g) = ground {
+        velocity = clip_velocity(velocity, g);
+        planes.push(g);
+    }
+    planes.push(velocity.normalize_or_zero());
+    let mut remaining = dt;
+    let mut bumped = false;
+    for _ in 0..4 {
+        let end = position + velocity * remaining;
+        let hit = world.body_trace(position, end);
+        if hit.all_solid {
+            return (position, Vec3::ZERO, true);
+        }
+        position = position.lerp(end, hit.fraction);
+        if hit.fraction >= 1. {
+            break;
+        }
+        bumped = true;
+        remaining *= 1. - hit.fraction;
+        let mut n = hit.normal;
+        if n.z > 0. && n.z < ground_z() {
+            let flat = Vec3::new(n.x, n.y, 0.).normalize_or_zero();
+            if flat != Vec3::ZERO {
+                n = flat;
+            }
+        }
+        if planes.len() >= 5 {
+            return (position, Vec3::ZERO, true);
+        }
+        if planes.iter().any(|p| p.dot(n) > 0.99) {
+            velocity += n;
+            continue;
+        }
+        planes.push(n);
+        for i in 0..planes.len() {
+            if velocity.dot(planes[i]) >= 0.1 {
+                continue;
+            }
+            let mut clipped = clip_velocity(velocity, planes[i]);
+            for j in 0..planes.len() {
+                if j == i || clipped.dot(planes[j]) >= 0.1 {
+                    continue;
+                }
+                let both = clip_velocity(clipped, planes[j]);
+                if both.dot(planes[i]) >= 0. {
+                    clipped = both;
+                    continue;
+                }
+                let crease = planes[i].cross(planes[j]).normalize_or_zero();
+                clipped = crease * crease.dot(velocity);
+                for k in 0..planes.len() {
+                    if k != i && k != j && clipped.dot(planes[k]) < 0.1 {
+                        return (position, Vec3::ZERO, true);
+                    }
+                }
+            }
+            velocity = clipped;
+            break;
+        }
+    }
+    (position, velocity, bumped)
+}
 /// `slide` plus whether the move hit anything (native PM_SlideMove's return value).
-fn slide_bumped(world: &World, mut position: Vec3, mut velocity: Vec3, dt: f32, walking: bool) -> (Vec3, Vec3, bool) {
+fn slide_bumped(world: &World, mut position: Vec3, mut velocity: Vec3, dt: f32, walking: bool, ground: Option<Vec3>) -> (Vec3, Vec3, bool) {
+    if walking {
+        return native_slide(world, position, velocity, dt, ground);
+    }
     let mut bumped = false;
     let mut remaining = dt;
     let mut normals = Vec::new();

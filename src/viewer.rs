@@ -2550,6 +2550,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         }
         loop_span = crate::frame_profile::span("loop_npc_glue");
         npcs.summon(alice.ally_target());
+        npcs.summon_body(alice.summon_target());
         npcs.activate_levels(&interactions.levels);
         npcs.notarget(stats.ignores_alice());
         if active && !story.busy() && !interactions.scripted() && world_dt > 0. {
@@ -3223,6 +3224,8 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
             { let _q = crate::frame_profile::span("level_art_effects");
             level_art.effects(&interactions, camera, &scene.atmosphere); }
             alice.draw_effects(camera, fullbright, show_alice);
+            // The summon is drawn with the weapon effects, after the main queue flush.
+            crate::lighting::flush_figures(&scene.world, camera);
             let can_aim = !interactions.level_blocks_weapons() && !flying
                 && !pand_cinematic
                 && scripted_camera.is_none()

@@ -1957,6 +1957,8 @@ pub struct Npcs {
     models: Vec<Model>,
     actors: Vec<Actor>,
     material: crate::character::SkinMaterial,
+    /// Live Demon Dice summon: an Actor hull is solid to every other body (published each frame).
+    summon_body: Option<combat::Target>,
     pub greetings: u64,
 }
 impl Npcs {
@@ -2630,6 +2632,7 @@ impl Npcs {
             actors,
             material: crate::character::skin_material()?,
             greetings: 0,
+            summon_body: None,
         })
     }
     pub fn summon(&mut self, target: Option<combat::Target>) {
@@ -2653,6 +2656,10 @@ impl Npcs {
                 g.opponents.summon = target;
             }
         }
+    }
+    /// The summoned demon's hull, solid to enemies and to Alice whatever side it fights for.
+    pub fn summon_body(&mut self, body: Option<combat::Target>) {
+        self.summon_body = body;
     }
     pub fn provoke_summon(&mut self, id: usize) {
         if let Some(p) = self.actors.get_mut(id).and_then(|a| a.resident.as_mut()) {
@@ -2731,6 +2738,17 @@ impl Npcs {
                 push[y] += shove;
             }
         }
+        if let Some(s) = &self.summon_body {
+            // The summon steers itself; the enemy gives way fully.
+            for (i, b) in bodies.iter().enumerate() {
+                let d = b.center - s.center;
+                let flat = d.truncate();
+                let gap = b.half.x + s.half.x;
+                if d.z.abs() >= b.half.z + s.half.z || flat.length() >= gap { continue; }
+                let dir = if flat.length() > 0.01 { flat.normalize() } else { Vec2::X };
+                push[i] += dir.extend(0.) * (gap - flat.length());
+            }
+        }
         for (t, delta) in bodies.into_iter().zip(push) {
             if delta.length_squared() < 1e-6 { continue; }
             let a = &mut self.actors[t.id];
@@ -2748,7 +2766,7 @@ impl Npcs {
         let half = crate::collision::PLAYER_HALF;
         let center = feet + crate::collision::PLAYER_CENTER;
         let mut out = Vec3::ZERO;
-        for t in self.targets() {
+        for t in self.targets().into_iter().chain(self.summon_body) {
             let d = center - t.center;
             let flat = d.truncate();
             let gap = t.half.x + half.x;

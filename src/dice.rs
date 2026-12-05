@@ -243,6 +243,15 @@ impl Demon {
     pub fn center(&self) -> Vec3 {
         self.feet + Vec3::Z * 40.
     }
+    /// The tiki's `loopsound` for the current clip (volume 0.6, radius 256 in every demon tiki).
+    pub fn loop_sound(&self) -> Option<&'static str> {
+        match (self.kind, self.phase) {
+            (0, Phase::Idle | Phase::Appear) => Some("sound/character/demon/lesser/dmnlsr_flynrml.wav"),
+            (0, Phase::Move) => Some("sound/character/demon/lesser/dmnlsr_flyfast.wav"),
+            (1, Phase::Move) => Some("sound/character/demon/normal/dmnnrm_walkfast.wav"),
+            _ => None,
+        }
+    }
     pub fn target(&self) -> Target {
         Target {
             id: SUMMON,
@@ -1477,6 +1486,28 @@ impl Art {
                     }
                     crate::render_fx::effect(mesh, crate::materials::Blend::AlphaAdd);
                 }
+            }
+            // The tiki's own client emitters (lightning flares, flame jets/ball, ice breath) follow
+            // their animation events and tags.
+            let growth = match d.phase {
+                Phase::Appear => (d.time / 0.7).clamp(0.01, 1.),
+                Phase::Vanish => (1. - d.time / 0.5 * 0.9).max(0.1),
+                _ => 1.,
+            };
+            if !matches!(d.phase, Phase::Dead) {
+                let (clip, looping) = d.clip();
+                self.puppets[d.kind].draw_effects(
+                    clip,
+                    d.time,
+                    looping,
+                    Transform {
+                        translation: d.feet,
+                        rotation: Quat::from_rotation_z(d.yaw),
+                    },
+                    growth,
+                    camera,
+                    &atmosphere,
+                );
             }
             if d.phase == Phase::Vanish {
                 self.poof[d.kind].draw(

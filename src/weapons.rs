@@ -1344,6 +1344,14 @@ impl Visuals {
                     }),
             )
             .chain(ice_loop)
+            .chain(self.dice.demon.iter().filter_map(|d| {
+                d.loop_sound().map(|path| crate::audio::LoopCue {
+                    id: 0x5_0000_0000usize,
+                    origin: d.center(),
+                    path,
+                    clock: None,
+                })
+            }))
             .chain(self.heavy.charge.iter().map(|c| crate::audio::LoopCue {
                 id: 0x3_0000_0000usize + c.id as usize,
                 origin: c.pose.translation,

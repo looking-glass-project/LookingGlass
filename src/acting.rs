@@ -45,10 +45,25 @@ const EXTRA: [&str; 17] = [
 
 thread_local! {
     static DEBUG: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// The last gesture that was cut short, and why. Latched until the next cut, because the
+    /// per-tick inputs above can flip for a single 120 Hz tick that a recording never shows.
+    static CUT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Caller context for the next update (which character.rs path and its raw inputs).
+    static CONTEXT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 /// FPS Debug row: why an idle gesture starts or is cancelled (the inputs of `Acting::update`).
 pub fn debug_row() -> String {
-    DEBUG.with(|d| d.borrow().clone())
+    let row = DEBUG.with(|d| d.borrow().clone());
+    let cut = CUT.with(|c| c.borrow().clone());
+    if cut.is_empty() {
+        row
+    } else {
+        format!("{row} | cut {cut}")
+    }
+}
+/// Raw inputs behind `idle`/`allowed`/`busy`, recorded with a cut for the Debug row.
+pub fn debug_context(context: String) {
+    CONTEXT.with(|c| *c.borrow_mut() = context);
 }
 type Commands = crate::animation_events::Model;
 use crate::animation_events::{Command, VisualState};
@@ -169,13 +184,26 @@ impl Acting {
                 "Invalid saved gesture time"
             );
         }
+        if state.current.as_ref().map(|p| &p.clip) != self.state.current.as_ref().map(|p| &p.clip) {
+            self.note_cut("restored from snapshot");
+        }
         self.state = state.clone();
         self.health = None;
         self.hurt = false;
         self.cues.clear();
         Ok(())
     }
+    fn note_cut(&self, why: &str) {
+        let Some(play) = &self.state.current else {
+            return;
+        };
+        let context = CONTEXT.with(|c| c.borrow().clone());
+        CUT.with(|c| {
+            *c.borrow_mut() = format!("{} at {:.2}s: {why} [{context}]", play.clip, play.time)
+        });
+    }
     pub fn reset(&mut self) {
+        self.note_cut("reset");
         self.state = State::default();
         self.health = None;
         self.hurt = false;
@@ -268,6 +296,10 @@ impl Acting {
             )
         });
         if !allowed || busy || self.state.weapon != weapon {
+            self.note_cut(&format!(
+                "gate allowed {} busy {} wpn {weapon}/{}",
+                allowed as u8, busy as u8, self.state.weapon
+            ));
             self.state.current = None;
             self.state.idle = 0.;
             self.state.weapon = weapon;
@@ -275,6 +307,7 @@ impl Acting {
             return;
         }
         if self.hurt {
+            self.note_cut("hurt");
             self.hurt = false;
             self.state.idle = 0.;
             // Continuous hazards must allow the reaction to finish, rather than
@@ -308,6 +341,7 @@ impl Acting {
                 .as_ref()
                 .is_none_or(|p| !p.clip.starts_with("pain_"))
             {
+                self.note_cut(if idle { "talk ended" } else { "not idle" });
                 self.state.current = None;
             }
             self.state.idle = 0.;

@@ -1103,6 +1103,12 @@ impl Character {
             || player.script_motion > 0
             || player.ledge.is_some()
         {
+            crate::acting::debug_context(format!(
+                "scripted: motion {:?} script {} ledge {}",
+                self.animator.motion,
+                player.script_motion,
+                player.ledge.is_some() as u8
+            ));
             self.power_pose
                 .update(dt, false, false, &mut self.actions.pose, &self.upper);
             self.acting.update(dt, false, false, false, weapon.selected);
@@ -1210,6 +1216,18 @@ impl Character {
                 });
             self.acting.hit_context(attacker, player.immersion.level > 0);
         }
+        crate::acting::debug_context(format!(
+            "motion {:?} grounded {} climb {} fp {} vel {:.1} action {}",
+            self.animator.motion,
+            player.grounded as u8,
+            player.climbing() as u8,
+            first_person as u8,
+            player.velocity.truncate().length(),
+            self.actions
+                .playing
+                .as_ref()
+                .map_or("-".to_string(), |p| format!("{:?}", p.action)),
+        ));
         self.acting.update(
             dt,
             idle,

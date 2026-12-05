@@ -456,7 +456,7 @@ impl Player {
         }
         let previous_ground = self.grounded;
         // Native PM_GroundTrace probes 0.25 units down (fgamex86 double at 0x1015d2c8).
-        let ground = world.body_trace(self.feet, self.feet - Vec3::Z * GROUND_PROBE);
+        let ground = crate::collision::prefer_floor(|| world.body_trace(self.feet, self.feet - Vec3::Z * GROUND_PROBE));
         self.grounded = !ground.start_solid
             && ground.fraction < 1.
             && walkable(world, self.feet, ground.normal)
@@ -627,7 +627,7 @@ impl Player {
                 let height = STEP_HEIGHT * up.fraction;
                 let raised = start + Vec3::Z * height;
                 let (step, step_velocity) = slide(world, raised, velocity, FIXED_DT, true);
-                let down = world.body_trace(step, step - Vec3::Z * (height + 2.));
+                let down = crate::collision::prefer_floor(|| world.body_trace(step, step - Vec3::Z * (height + 2.)));
                 if !down.start_solid
                     && down.fraction < 1.
                     && walkable(world, step - Vec3::Z * (height + 2.) * down.fraction, down.normal)
@@ -675,7 +675,7 @@ impl Player {
         } else {
             GROUND_PROBE
         };
-        let down = world.body_trace(self.feet, self.feet - Vec3::Z * distance);
+        let down = crate::collision::prefer_floor(|| world.body_trace(self.feet, self.feet - Vec3::Z * distance));
         self.grounded = !down.start_solid
             && down.fraction < 1.
             && walkable(world, self.feet - Vec3::Z * distance * down.fraction, down.normal)

@@ -1001,10 +1001,29 @@ fn clip_hull(hull: &Hull, start: Vec3, end: Vec3, half: Vec3, result: &mut Trace
         }
         return;
     }
-    if enter.is_finite() && enter < leave && enter < result.fraction {
-        result.fraction = enter.max(0.);
-        result.normal = normal;
+    if enter.is_finite() && enter < leave {
+        // Ground probes: when the box touches a floor and a steeper face at once (both entering
+        // at <= 0), report the floor. Native returns the floor in that crease (CE log: Alice
+        // keeps walking on normal.z 0.98 along the root wall where this picked 0.41 faces).
+        let touching_floor = PREFER_FLOOR.with(|f| f.get())
+            && enter <= 0.
+            && result.fraction <= 0.
+            && normal.z > result.normal.z;
+        if enter < result.fraction || touching_floor {
+            result.fraction = enter.max(0.);
+            result.normal = normal;
+        }
     }
+}
+thread_local! {
+    static PREFER_FLOOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Runs a ground probe that prefers the floor plane among faces touching the box at fraction 0.
+pub fn prefer_floor<R>(probe: impl FnOnce() -> R) -> R {
+    PREFER_FLOOR.with(|f| f.set(true));
+    let result = probe();
+    PREFER_FLOOR.with(|f| f.set(false));
+    result
 }
 
 // A thin, two-sided triangular prism. Face and edge/axis bevels describe the

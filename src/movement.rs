@@ -39,6 +39,8 @@ pub(crate) const STEP_HEIGHT: f32 = 18.;
 /// Native step height (double 0x1015bdf0 = 31.0 in FUN_10048090 and PmoveSingle's final step-down).
 /// Only the downward follow uses it; step-up keeps the port's 18 that the route tests rely on.
 const STEP_DOWN: f32 = 31.;
+/// Native step-up height (the same 31.0 at double 0x1015bdf0: FUN_10048090 raises the body by it).
+const STEP_UP: f32 = 31.;
 const GROUND_PROBE: f32 = 0.25;
 pub const GRAVITY: f32 = 800.;
 // Local Player jump event: half gravity in the ordinary, unpowered state.
@@ -623,25 +625,26 @@ impl Player {
         }
         let start = self.feet;
         let velocity = self.velocity;
-        let (mut next, mut next_velocity) = slide(world, start, velocity, FIXED_DT, was_ground);
-        if was_ground && horizontal.length_squared() > 0.1 {
-            let up = world.body_trace(start, start + Vec3::Z * STEP_HEIGHT);
-            if !up.start_solid && !up.all_solid && up.fraction > 0. {
-                let height = STEP_HEIGHT * up.fraction;
-                let raised = start + Vec3::Z * height;
-                let (step, step_velocity) = slide(world, raised, velocity, FIXED_DT, true);
-                let down = crate::collision::prefer_floor(|| world.body_trace(step, step - Vec3::Z * (height + 2.)));
-                if !down.start_solid
-                    && down.fraction < 1.
-                    && walkable(world, step - Vec3::Z * (height + 2.) * down.fraction, down.normal)
-                {
-                    let step = step - Vec3::Z * (height + 2.) * down.fraction;
-                    if (step - start).truncate().length_squared()
-                        > (next - start).truncate().length_squared() + 0.0001
-                    {
-                        next = step;
-                        next_velocity = step_velocity;
-                    }
+        let (mut next, mut next_velocity, bumped) = slide_bumped(world, start, velocity, FIXED_DT, was_ground);
+        // Native PM_StepSlideMove (fgamex86 FUN_10048090): when the slide bumped, retry from 31
+        // units higher with the original velocity and take that result unless it lands on a
+        // steep floor; there is no "did it get further" comparison. The retry only runs when the
+        // slide ended falling or there is walkable floor within 31 units below the start.
+        if was_ground && bumped {
+            let below = world.body_trace(start, start - Vec3::Z * STEP_UP);
+            let raised = start + Vec3::Z * STEP_UP;
+            if (next_velocity.z <= 0. || (below.fraction < 1. && below.normal.z >= 0.7))
+                && !world.body_trace(raised, raised).start_solid
+            {
+                let (step, step_velocity, _) = slide_bumped(world, raised, velocity, FIXED_DT, true);
+                let down = world.body_trace(step, step - Vec3::Z * STEP_UP);
+                if !down.start_solid && down.fraction < 1. && down.normal.z < ground_z() {
+                    // Stepped onto a steep face: keep the first slide, never lower than the start.
+                    next.z = next.z.max(start.z);
+                    next_velocity -= down.normal * next_velocity.dot(down.normal) * 1.001;
+                } else {
+                    next = step - Vec3::Z * STEP_UP * down.fraction;
+                    next_velocity = step_velocity;
                 }
             }
         }
@@ -862,7 +865,13 @@ fn vec3_z(mut v: Vec3, z: f32) -> Vec3 {
     v
 }
 
-fn slide(world: &World, mut position: Vec3, mut velocity: Vec3, dt: f32, walking: bool) -> (Vec3, Vec3) {
+fn slide(world: &World, position: Vec3, velocity: Vec3, dt: f32, walking: bool) -> (Vec3, Vec3) {
+    let (p, v, _) = slide_bumped(world, position, velocity, dt, walking);
+    (p, v)
+}
+/// `slide` plus whether the move hit anything (native PM_SlideMove's return value).
+fn slide_bumped(world: &World, mut position: Vec3, mut velocity: Vec3, dt: f32, walking: bool) -> (Vec3, Vec3, bool) {
+    let mut bumped = false;
     let mut remaining = dt;
     let mut normals = Vec::new();
     for _ in 0..5 {
@@ -872,12 +881,13 @@ fn slide(world: &World, mut position: Vec3, mut velocity: Vec3, dt: f32, walking
         let end = position + velocity * remaining;
         let hit = world.body_trace(position, end);
         if hit.all_solid {
-            return (position, Vec3::ZERO);
+            return (position, Vec3::ZERO, true);
         }
         position = position.lerp(end, hit.fraction);
         if hit.fraction >= 1. {
             break;
         }
+        bumped = true;
         remaining *= 1. - hit.fraction;
         let mut hit = hit;
         // Native PM_SlideMove (FUN_10047950): while walking, a plane under the walkable normal
@@ -909,7 +919,7 @@ fn slide(world: &World, mut position: Vec3, mut velocity: Vec3, dt: f32, walking
             }
         }
     }
-    (position, velocity)
+    (position, velocity, bumped)
 }
 
 pub(crate) fn constrain(v: Vec3, normals: &[Vec3]) -> Vec3 {

@@ -189,7 +189,7 @@ fn draw_pass(p: &Pass, indices: Option<&[u16]>) {
                 p.filter_fade,
             ),
         );
-        crate::lighting::apply(m, p.model, !f.fullbright && p.lit);
+        crate::lighting::apply(m, p.model, !f.fullbright && p.lit && !crate::lighting::menu_scene());
         }
         drop(uniform_span);
         let _geom = crate::frame_profile::span("fxr_geom");

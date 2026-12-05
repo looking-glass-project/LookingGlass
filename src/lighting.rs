@@ -84,9 +84,18 @@ pub fn without_lights_near<R>(point: Vec3, radius: f32, draw: impl FnOnce() -> R
 /// Runs `draw` with no map lightgrid (menu scenes that are not placed inside a map).
 pub fn without_grid<R>(draw: impl FnOnce() -> R) -> R {
     let saved = GRID.with(|g| g.borrow_mut().take());
+    MENU_SCENE.with(|m| m.set(true));
     let result = draw();
+    MENU_SCENE.with(|m| m.set(false));
     GRID.with(|g| *g.borrow_mut() = saved);
     result
+}
+thread_local! {
+    static MENU_SCENE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// True while a menu scene (no map, no actor light cube) is drawn: models keep full vertex colour.
+pub fn menu_scene() -> bool {
+    MENU_SCENE.with(|m| m.get())
 }
 pub fn select(mut lights: Vec<Light>, eye: Vec3, world: &World) {
     lights.retain(|l| {

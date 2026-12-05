@@ -2369,7 +2369,7 @@ fn draw_skin_deformed(
     // bounds centre (FUN_004a3c40; radius = bounds radius * 0.5). Renderer dlights take the native
     // per-vertex path (FUN_004a5ac0 + FUN_004a4fb0).
     let dynamic = crate::lighting::dynamic_lights();
-    let shading = (!fullbright && lo.x <= hi.x).then(|| {
+    let shading = (!fullbright && !crate::lighting::menu_scene() && lo.x <= hi.x).then(|| {
         // FUN_004a3c40: centre = frame bounds midpoint, radius = frame radius * scale * 0.5.
         let center = transform.point((mlo + mhi) * 0.5);
         let frame = crate::entity_light::Frame {

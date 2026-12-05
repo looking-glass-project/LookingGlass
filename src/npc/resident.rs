@@ -235,6 +235,13 @@ impl Resident {
             _ => Vec::new(),
         }
     }
+    /// Phantasmagoria ice chain world hits (point, normal) awaiting their decal.
+    pub fn take_chain_landings(&mut self) -> Vec<(Vec3, Vec3)> {
+        match &mut self.body {
+            Body::Wildlife(c) => std::mem::take(&mut c.landings),
+            _ => Vec::new(),
+        }
+    }
     pub fn health(&self) -> f32 {
         match &self.body {
             Body::Boojum(b) => b.health,

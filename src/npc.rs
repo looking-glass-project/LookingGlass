@@ -3236,6 +3236,13 @@ impl Npcs {
             .flat_map(|r| r.take_puddles())
             .collect()
     }
+    pub fn take_chain_landings(&mut self) -> Vec<(Vec3, Vec3)> {
+        self.actors
+            .iter_mut()
+            .filter_map(|a| a.resident.as_mut())
+            .flat_map(|r| r.take_chain_landings())
+            .collect()
+    }
     pub fn model_name(&self, id: usize) -> Option<&str> {
         self.actors.get(id).map(|a| a.spawn.model.as_str())
     }

@@ -3197,6 +3197,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         for at in npcs.take_puddles() {
             blood.puddle(&mut assets, &blood_specs, &scene.world, at);
         }
+        for (at, normal) in npcs.take_chain_landings() {
+            blood.chain_landing(&mut assets, &blood_specs, at, normal);
+        }
         blood.update(if active { dt } else { 0. });
         blood.draw_decals(pickup_clock);
         blood.draw(camera, &scene.atmosphere);

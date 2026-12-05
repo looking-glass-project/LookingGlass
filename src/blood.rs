@@ -266,6 +266,38 @@ impl Blood {
             texture: key,
         });
     }
+    /// Native PhantasmAttack mode 3 (fgamex86 0x10044720): a chain that ends on the world spawns a
+    /// decal (FUN_1005e790) named `boojum_impact_decal` with radius 24 (float 0x10163278) at the
+    /// trace end, oriented by the surface normal. It fades like every native decal poly.
+    pub fn chain_landing(
+        &mut self,
+        assets: &mut Assets,
+        specs: &BTreeMap<String, texture::MaterialSpec>,
+        at: Vec3,
+        normal: Vec3,
+    ) {
+        let key = "boojum_impact_decal".to_string();
+        let loaded = self.textures.entry(key.clone()).or_insert_with(|| {
+            let path = texture::resolve(assets, &key, specs)?;
+            let image = texture::decode(assets, &path).ok()?;
+            Some(Texture2D::from_rgba8(image.width, image.height, &image.pixels))
+        });
+        if loaded.is_none() {
+            return;
+        }
+        if self.decals.len() >= MAX_DECALS {
+            self.decals.remove(0);
+        }
+        self.decals.push(Decal {
+            center: at + normal * 0.4,
+            normal,
+            radius: 24.,
+            spin: 0.,
+            life: 10.,
+            age: 0.,
+            texture: key,
+        });
+    }
     pub fn clear_decals(&mut self) {
         self.decals.clear();
     }

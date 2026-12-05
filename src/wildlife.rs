@@ -229,6 +229,10 @@ pub struct Creature {
     /// CHARGE_ENEMY time left after a chain encased the enemy (ENEMY_STUNNED).
     #[serde(default)]
     stunned: f32,
+    /// World hits of this creature's ice chains not yet drawn: (point, surface normal).
+    /// Native PhantasmAttack mode 3 (0x10044720) spawns a `boojum_impact_decal` decal there.
+    #[serde(skip)]
+    pub landings: Vec<(Vec3, Vec3)>,
 }
 impl Creature {
     pub fn new(kind: Kind, feet: Vec3, yaw: f32, scale: f32, seed: usize) -> Self {
@@ -266,6 +270,7 @@ impl Creature {
             think: 0.,
             chains: Vec::new(),
             stunned: 0.,
+            landings: Vec::new(),
         }
     }
     pub fn target(&self, id: usize) -> Target {
@@ -1020,6 +1025,7 @@ impl Creature {
         let targets = self.opponents.bodies(eye);
         let context = combat::Context { world, targets: &targets };
         let mut frozen = false;
+        let mut landings = Vec::new();
         for (chain, from) in self.chains.iter_mut().zip(froms) {
             chain.from = from;
             if chain.done {
@@ -1043,10 +1049,15 @@ impl Creature {
                 }
             }
             if reach < 1. {
+                // A trace that ends on the world (not an actor) leaves the native radius 24 decal.
+                if !chain.done && !ray.start_solid {
+                    landings.push((from.lerp(next, reach), ray.normal));
+                }
                 chain.done = true;
             }
             chain.tip = from.lerp(next, reach);
         }
+        self.landings.extend(landings);
         if frozen && self.stunned == 0. {
             self.stunned = 3. + (self.random() % 2001) as f32 / 1000.;
         }

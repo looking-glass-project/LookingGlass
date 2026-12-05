@@ -1375,7 +1375,11 @@ impl Character {
     }
     pub fn audio_loops(&self) -> Vec<crate::audio::LoopCue> {
         let (weapon, scale) = self.actions.equipment();
-        self.visuals.audio_loops(weapon == 4 && scale > 0.)
+        // The idle gesture hides the held wand, so its restored hum yields to the gesture's own loop.
+        let held = weapon == 4 && scale > 0. && !self.acting.hide_weapon();
+        let mut loops = self.visuals.audio_loops(held);
+        loops.extend(self.acting.audio_loops(self.visuals.eye()));
+        loops
     }
     pub fn take_world_audio(&mut self) -> Vec<(&'static str, Vec3)> {
         std::mem::take(&mut self.visuals.spatial_sounds)

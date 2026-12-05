@@ -502,6 +502,23 @@ impl Acting {
     pub fn take_audio(&mut self) -> Vec<crate::audio::events::Cue> {
         std::mem::take(&mut self.cues)
     }
+    /// The wand Alice pulls out in `wand_idle1` streams ice (its `smoker`/`cubes` fire emitters),
+    /// so it also carries the `fire` animation's `0 loopsound icewand_fire.wav .6 384` for as long
+    /// as it is attached (attach frame 15, removed frame 89).
+    pub fn audio_loops(&self, fallback: Vec3) -> Vec<crate::audio::LoopCue> {
+        self.visual()
+            .attachments
+            .values()
+            .find(|a| a.model.trim_end_matches(".tik") == "w_icewand")
+            .map(|a| crate::audio::LoopCue {
+                id: 0x4_0000_0000usize,
+                origin: self.mount.map_or(fallback, |(at, _)| at.translation),
+                path: "sound/weapon/icewand/icewand_fire.wav",
+                clock: Some(a.age),
+            })
+            .into_iter()
+            .collect()
+    }
     /// Explicitly staged visual evidence; never used by the gameplay controller.
     pub fn stage(&mut self, clip: &str, time: f32, weapon: usize) -> Result<()> {
         let time = time.min(

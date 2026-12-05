@@ -1272,6 +1272,9 @@ pub struct Visuals {
     pub hits: Vec<Hit>,
 }
 impl Visuals {
+    pub fn eye(&self) -> Vec3 {
+        self.eye
+    }
     pub fn croquet_in_flight(&self) -> bool {
         self.projectiles.iter().any(|p| p.model == 11)
     }

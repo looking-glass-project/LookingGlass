@@ -434,6 +434,14 @@ pub fn length(assets: &mut Assets, path: &str) -> Result<f32> {
     Ok(clip.samples.len() as f32 / clip.rate as f32)
 }
 /// Volume the original's TIKI files give a sound everywhere they play it.
+/// `min_dist` the original's TIKI files give a sound; the insane children use 128.
+fn authored_radius(path: &str) -> f32 {
+    if path.starts_with("sound/character/insane_children/") && !path.ends_with("/idle1.wav") && !path.ends_with("/idle2.wav") && !path.ends_with("/idle3.wav") {
+        128.
+    } else {
+        384.
+    }
+}
 fn authored_volume(path: &str) -> f32 {
     match path.strip_prefix("sound/character/insane_children/") {
         // `Chatter("snd_idle", 1, 1, CHAN_VOICE)` plays the alias at full volume.
@@ -639,6 +647,8 @@ struct Effect {
     acoustics: Arc<acoustics::Controls>,
     origin: Option<Vec3>,
     volume: f32,
+    /// The sound's authored `min_dist`; full volume inside it.
+    radius: f32,
     obstruction: f32,
 }
 pub struct LoopCue {
@@ -1021,7 +1031,7 @@ impl Audio {
             .chain(self.loops.values().map(|l| &l.effect))
         {
             let (l, r, attenuation) = e.origin.map_or((0.70710677, 0.70710677, 1.), |p| {
-                spatial(p - listener, yaw, 384.)
+                spatial(p - listener, yaw, e.radius)
             });
             e.pan.set(l, r);
             e.sink.set_volume(
@@ -1318,6 +1328,7 @@ impl Audio {
                             acoustics,
                             origin: Some(cue.origin),
                             volume,
+                            radius: 384.,
                             obstruction: 0.,
                         },
                     },
@@ -1527,6 +1538,7 @@ impl Audio {
             acoustics,
             origin: request.origin,
             volume: request.volume,
+            radius: authored_radius(&request.path),
             obstruction: 0.,
         };
         if reaction.is_some() {

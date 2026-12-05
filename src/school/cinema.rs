@@ -360,13 +360,19 @@ impl School {
         };
         let time = self.theatre_child_time();
         for c in &d.child_sounds {
-            let (clip, at) = theatre::child_clip(c.child, time);
+            let skipped = self.first_cinema.as_ref().is_some_and(|s| s.skipped);
+            let (clip, at) = theatre::child_state(c.child, time, skipped);
             if clip == c.clip {
                 clocks.push(crate::audio::world::Clock {
                     key: c.key,
                     time: at - c.at,
                     period: Some(c.period),
-                    origin: d.child_pose(c.child, time).translation,
+                    origin: if skipped {
+                        d.skipped_child_pose(c.child)
+                    } else {
+                        d.child_pose(c.child, time)
+                    }
+                    .translation,
                     cues: c.cues,
                 });
             }
@@ -830,13 +836,13 @@ impl Art {
             children: [
                 (
                     "c_insanechild_spikes",
-                    &["idle01", "idle03", "antictrans_antic01"][..],
+                    &["idle01", "idle03", "antictrans_antic01", "idle06"][..],
                 ),
                 (
                     "c_insanechild_brain",
                     &["idle01", "idle_reg_swipe", "idle_reg_tick"][..],
                 ),
-                ("c_insanechild_vise", &["idle01", "idle06"][..]),
+                ("c_insanechild_vise", &["idle01", "idle06", "idle_reg_tick"][..]),
             ]
             .into_iter()
             .map(|(m, c)| Puppet::load(assets, m, c, specs))
@@ -1009,8 +1015,14 @@ impl Art {
             } else {
                 Default::default()
             });
-            let (clip, at) = theatre::child_clip(i, child_time);
-            self.children[i].draw(clip, at, true, d.child_pose(i, child_time), 1., bright);
+            let skipped = s.is_some_and(|s| s.skipped);
+            let (clip, at) = theatre::child_state(i, child_time, skipped);
+            let pose = if skipped {
+                d.skipped_child_pose(i)
+            } else {
+                d.child_pose(i, child_time)
+            };
+            self.children[i].draw(clip, at, true, pose, 1., bright);
         }
         if theatre {
             for (i, effect) in self.steam.iter_mut().enumerate() {

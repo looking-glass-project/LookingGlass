@@ -44,6 +44,17 @@ pub(super) fn child_clip(i: usize, t: f32) -> (&'static str, f32) {
     let &(at, clip) = child_cues(i).iter().rev().find(|(at, _)| t >= *at).unwrap();
     (clip, t - at)
 }
+/// `S1_End`, run when the scene is skipped, warps the children to their final
+/// spots and sets these clips (the script's later `idle_reg_swipe` replaces
+/// actor 2's `idle03`; actor 3 stands on `theatre_pos5`).
+const SKIP_CLIPS: [&str; 3] = ["idle06", "idle_reg_swipe", "idle_reg_tick"];
+pub(super) fn child_state(i: usize, t: f32, skipped: bool) -> (&'static str, f32) {
+    if skipped {
+        (SKIP_CLIPS[i], (t - END).max(0.))
+    } else {
+        child_clip(i, t)
+    }
+}
 
 /// The theatre's `insane_actor1..3`.
 const CHILD_MODELS: [&str; 3] = ["c_insanechild_spikes", "c_insanechild_brain", "c_insanechild_vise"];
@@ -53,6 +64,13 @@ const CHILD_MODELS: [&str; 3] = ["c_insanechild_spikes", "c_insanechild_brain", 
 /// so a newly started clip plays its frame-zero sound.
 const CHILD_SOUNDS: &[(usize, &str, &str, &[(f32, &str)])] = &[
     (0, "idle03", "insane_actor1 idle03", &[(0., "sound/character/insane_children/idle03.wav")]),
+    (0, "idle06", "insane_actor1 idle06", &[(0., "sound/character/insane_children/idle06.wav")]),
+    (
+        2,
+        "idle_reg_tick",
+        "insane_actor3 idle_reg_tick",
+        &[(0., "sound/character/insane_children/idle_reg_tick.wav")],
+    ),
     (
         0,
         "antictrans_antic01",
@@ -92,7 +110,7 @@ pub(super) fn child_sounds(assets: &mut Assets) -> Result<Vec<ChildSound>> {
         let rig = crate::skeletal::Skeleton::parse(&assets.read(&format!("{}/{}", def.path, def.model))?)?;
         let events = crate::animation_events::Model::load(assets, &path)?;
         let mut clips: Vec<&str> = Vec::new();
-        for &(_, clip) in child_cues(child) {
+        for &(_, clip) in child_cues(child).iter().chain(&[(0., SKIP_CLIPS[child])]) {
             if !clips.contains(&clip) {
                 clips.push(clip);
             }
@@ -201,6 +219,10 @@ impl Data {
             self.points["alice_gnome_pos"]
         }
     }
+    /// Where `S1_End` leaves the children after a skip: `theatre_pos1`, `theatre_pos4`, `theatre_pos5`.
+    pub(super) fn skipped_child_pose(&self, i: usize) -> Transform {
+        self.points[["theatre_pos1", "theatre_pos4", "theatre_pos5"][i]]
+    }
     pub(super) fn child_pose(&self, i: usize, t: f32) -> Transform {
         let moved = i == 0 && t >= 33.3;
         let mut p = self.points[if moved {
@@ -287,9 +309,11 @@ mod tests {
         let expected = [
             (0, "idle03", 0., 2.2),
             (0, "antictrans_antic01", 0., 0.9),
+            (0, "idle06", 0., 2.3),
             (1, "idle_reg_swipe", 0., 1.35),
             (1, "idle_reg_tick", 0.7, 1.35),
             (2, "idle06", 0., 2.3),
+            (2, "idle_reg_tick", 0.7, 1.35),
         ];
         assert_eq!(sounds.len(), expected.len());
         for (s, (c, n, a, p)) in sounds.iter().zip(expected) {

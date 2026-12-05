@@ -53,6 +53,10 @@ struct Decal {
     life: f32,
     age: f32,
     texture: String,
+    /// Native CG_ImpactMark texture axes (s, t); None uses `spin` around the normal.
+    axes: Option<(Vec3, Vec3)>,
+    /// Shader alphaFunc (materials::Stage::alpha_test codes).
+    alpha_test: u8,
 }
 const MAX_DECALS: usize = 48;
 /// Native decal polys (CE hook on the engine's poly add, game-clock): vertex RGBA 255,255,255,255
@@ -61,9 +65,30 @@ const FADE: f32 = 1.;
 fn decal_alpha(life: f32, age: f32) -> f32 {
     ((life - age) / FADE).clamp(0., 1.)
 }
+/// CG_ImpactMark (cgamex86 0x3001e030) with orientation 0, as ET_DECAL passes it (0x3001bba0):
+/// angles = vectoangles(-nx, -ny, nz) (0x30027370), AnglesToAxis (0x3002a090), axis[2] *= -1.
+/// Texture s runs along axis[1] and t along axis[2], both `dot(p - origin, axis) * 0.5 / r + 0.5`.
+fn impact_mark_axes(normal: Vec3) -> (Vec3, Vec3) {
+    let v = vec3(-normal.x, -normal.y, normal.z);
+    let yaw = if v.x == 0. && v.y == 0. { 0. } else { v.y.atan2(v.x) };
+    let pitch = -v.z.atan2(v.x.hypot(v.y));
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    // Roll 0: axis[1] = (-sy, cy, 0), axis[2] = (sp*cy, sp*sy, cp).
+    (vec3(-sy, cy, 0.), -vec3(sp * cy, sp * sy, cp))
+}
 #[cfg(test)]
 mod decal_tests {
     use super::*;
+    #[test]
+    fn impact_mark_axes_match_native_floor_and_wall() {
+        // Floor: vectoangles(0,0,1) = (-90, 0, 0) -> axis[1] = +Y, -axis[2] = +X.
+        let (s, t) = impact_mark_axes(Vec3::Z);
+        assert!(s.abs_diff_eq(Vec3::Y, 1e-5) && t.abs_diff_eq(Vec3::X, 1e-5), "{s} {t}");
+        // Wall facing +X: v = (-1,0,0), yaw 180, pitch 0 -> axis[1] = -Y, -axis[2] = -Z.
+        let (s, t) = impact_mark_axes(Vec3::X);
+        assert!(s.abs_diff_eq(-Vec3::Y, 1e-5) && t.abs_diff_eq(-Vec3::Z, 1e-5), "{s} {t}");
+    }
     /// Native CE capture: full alpha through 9 s, ~half at 9.5 s, gone at 10 s.
     #[test]
     fn alpha_matches_native_timeline() {
@@ -228,6 +253,8 @@ impl Blood {
             life: 10.,
             age: 0.,
             texture: key,
+            axes: None,
+            alpha_test: 0,
         });
     }
     /// Native `floordecal lava_puddle1_1 24`: a radius-24 puddle on the floor under `at`.
@@ -264,6 +291,8 @@ impl Blood {
             life: 10.,
             age: 0.,
             texture: key,
+            axes: None,
+            alpha_test: 0,
         });
     }
     /// Native PhantasmAttack mode 3 (fgamex86 0x10044720): a chain that ends on the world spawns a
@@ -285,6 +314,13 @@ impl Blood {
         if loaded.is_none() {
             return;
         }
+        let Some(normal) = normal.try_normalize().filter(|_| at.is_finite()) else { return };
+        // decals.shader: ice_splotch.tga, GL_SRC_ALPHA/ONE_MINUS_SRC_ALPHA, alphaFunc GE128, so
+        // the splotch edge erodes as the vertex alpha fades rather than going translucent.
+        let alpha_test = specs
+            .get(&key)
+            .and_then(|m| m.stages.first())
+            .map_or(0, |s| s.alpha_test);
         if self.decals.len() >= MAX_DECALS {
             self.decals.remove(0);
         }
@@ -296,6 +332,8 @@ impl Blood {
             life: 10.,
             age: 0.,
             texture: key,
+            axes: Some(impact_mark_axes(normal)),
+            alpha_test,
         });
     }
     pub fn clear_decals(&mut self) {
@@ -321,10 +359,14 @@ impl Blood {
     pub fn draw_decals(&self, _clock: f32) {
         for d in &self.decals {
             let Some(Some(texture)) = self.textures.get(&d.texture) else { continue };
-            let x = d.normal.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
-            let y = d.normal.cross(x);
-            let (sin, cos) = d.spin.sin_cos();
-            let (x, y) = ((x * cos + y * sin) * d.radius, (y * cos - x * sin) * d.radius);
+            let (x, y) = if let Some((s, t)) = d.axes {
+                (s * d.radius, t * d.radius)
+            } else {
+                let x = d.normal.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
+                let y = d.normal.cross(x);
+                let (sin, cos) = d.spin.sin_cos();
+                ((x * cos + y * sin) * d.radius, (y * cos - x * sin) * d.radius)
+            };
             // Native `blood*_decal` / `g_` / `o_` materials: unlit (nolightmap), GL_SRC_ALPHA /
             // GL_ONE_MINUS_SRC_ALPHA, alphagen vertex over white vertex colour. Drawing them through the
             // lit cutout fallback gave hard, shaded edges and the wrong colour.
@@ -343,7 +385,7 @@ impl Blood {
                 indices: vec![0, 1, 2, 0, 2, 3],
                 texture: Some(texture.clone()),
             };
-            crate::render_fx::effect(&mesh, crate::materials::Blend::Alpha);
+            crate::render_fx::effect_tested(&mesh, crate::materials::Blend::Alpha, d.alpha_test);
         }
     }
 }

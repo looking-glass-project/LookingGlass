@@ -187,6 +187,9 @@ fn phantom_drains_will_and_chain_releases_on_cover_or_death() {
         let f = run(&mut blocked, &wall(), vec3(250., 0., 48.), 60);
         assert!(f.freeze.is_empty());
         assert!(blocked.chains.iter().all(|c| c.tip.x <= 61.));
+        // fgamex86 0x100448d8: each chain that stops on the world queues one ice decal there.
+        assert_eq!(blocked.landings.len(), 2, "{:?}", blocked.landings);
+        assert!(blocked.landings.iter().all(|(at, n)| at.x <= 61. && n.length() > 0.9));
     }
     assert!(froze > 0, "no chain reached Alice");
     g.set(Phase::Ranged);

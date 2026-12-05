@@ -453,6 +453,10 @@ fn pass_at(
     })
 }
 pub fn effect(mesh: &Mesh, blend: Blend) {
+    effect_tested(mesh, blend, 0);
+}
+/// `effect` with a shader `alphaFunc` (materials::Stage::alpha_test codes, 2 = GE128).
+pub fn effect_tested(mesh: &Mesh, blend: Blend, alpha_test: u8) {
     if !active() {
         draw_mesh(mesh);
         return;
@@ -469,6 +473,7 @@ pub fn effect(mesh: &Mesh, blend: Blend) {
         mesh,
         &Stage {
             blend,
+            alpha_test,
             ..Default::default()
         },
         true,

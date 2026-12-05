@@ -43,6 +43,13 @@ const EXTRA: [&str; 17] = [
     "pain_knockdown",
 ];
 
+thread_local! {
+    static DEBUG: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+/// FPS Debug row: why an idle gesture starts or is cancelled (the inputs of `Acting::update`).
+pub fn debug_row() -> String {
+    DEBUG.with(|d| d.borrow().clone())
+}
 type Commands = crate::animation_events::Model;
 use crate::animation_events::{Command, VisualState};
 
@@ -253,6 +260,13 @@ impl Acting {
         if dt <= 0. {
             return;
         }
+        DEBUG.with(|d| {
+            *d.borrow_mut() = format!(
+                "idle {} allowed {} busy {} wpn {}/{} t {:.1} clip {}",
+                idle as u8, allowed as u8, busy as u8, weapon, self.state.weapon, self.state.idle,
+                self.state.current.as_ref().map_or("-", |p| p.clip.as_str())
+            )
+        });
         if !allowed || busy || self.state.weapon != weapon {
             self.state.current = None;
             self.state.idle = 0.;

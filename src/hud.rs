@@ -366,7 +366,7 @@ impl Hud {
             let extra_row = EXTRA.with(|e| format!("parts {}", e.borrow().iter()
                 .map(|(n, ms)| format!("{} {ms:.1}", n.trim_start_matches("pre_")))
                 .collect::<Vec<_>>().join("  ")));
-            let rows = [rows.to_vec(), vec![fx_row, extra_row, hitch_row, ice_row, crate::entity_light::debug_row(), crate::movement::debug_row()]].concat();
+            let rows = [rows.to_vec(), vec![fx_row, extra_row, hitch_row, ice_row, crate::entity_light::debug_row(), crate::movement::debug_row(), crate::acting::debug_row()]].concat();
             for (n, row) in rows.iter().enumerate() {
                 self.ui.label(row, 12. * text_scale, 28. * text_scale + size * (1.8 + 0.8 * n as f32), size * 0.8, Color::from_hex(0xffffff));
             }

@@ -284,6 +284,40 @@ fn menu_texture_path(
 }
 
 /// Quake III's smooth value noise in [-1, 1], as used by `rgbGen/alphaGen wave noise`.
+/// The original's full-screen 640x480 frustum (fov_x = fov_y = `fov`), cut down to `glass`
+/// so the mirror's render target holds exactly the part the glass shows.
+fn glass_projection(glass: Rect, fov: f32) -> Mat4 {
+    let full = Mat4::perspective_rh_gl(fov.to_radians(), 1., 1., 4096.);
+    let half = glass.size() * 0.5;
+    let centre = glass.center();
+    let (ax, bx) = (320. / half.x, (320. - centre.x) / half.x);
+    let (ay, by) = (240. / half.y, (centre.y - 240.) / half.y);
+    let remap = Mat4::from_cols(
+        vec4(ax, 0., 0., 0.),
+        vec4(0., ay, 0., 0.),
+        vec4(0., 0., 1., 0.),
+        vec4(bx, by, 0., 1.),
+    );
+    remap * full
+}
+struct MirrorView {
+    matrix: Mat4,
+    target: RenderTarget,
+}
+impl Camera for MirrorView {
+    fn matrix(&self) -> Mat4 {
+        self.matrix
+    }
+    fn depth_enabled(&self) -> bool {
+        true
+    }
+    fn render_pass(&self) -> Option<RenderPass> {
+        Some(self.target.render_pass.clone())
+    }
+    fn viewport(&self) -> Option<(i32, i32, i32, i32)> {
+        None
+    }
+}
 fn menu_noise(x: f32) -> f32 {
     let hash = |i: i32| {
         let mut n = (i as u32).wrapping_mul(0x9e3779b1) ^ 0x85ebca6b;
@@ -1469,42 +1503,69 @@ impl Menu {
         }
     }
     fn draw_mirror(&mut self) {
-        // Fitted to a native screenshot: head top at ~20% of the mirror, cropped at the thighs.
-        let eye = vec3(85., 0., 51.);
-        set_camera(&Camera3D {
-            position: eye,
-            target: vec3(0., 0., 51.),
-            up: Vec3::Z,
-            fovy: 40f32.to_radians(),
-            z_near: 1.,
-            render_target: Some(self.mirror_target.clone()),
-            aspect: Some(384. / 480.),
-            ..Default::default()
+        // alice.exe UIAlice3D::Draw (0x4c66e0) and UIWidget3D (0x4c5d30, 0x4c6050), with the
+        // values the controls menu gives the widget (0x4d2f30): models/alice.tik, zoom 0.5.
+        // The view is the whole 640x480 screen from the origin along +X, fov_x = fov_y = 30;
+        // the mirror art covers all of it but the glass, so only that rect is rendered here.
+        // Model bounds (R_ModelBounds -> TIKI bounds, 0x434bf0): the union of every frame of
+        // every animation alice.tik lists (TIKI_FillTIKIStructureSkel 0x43a780), scale 1.
+        const MINS: Vec3 = vec3(-94.34277, -38.6225, -82.21741);
+        const MAXS: Vec3 = vec3(65.87952, 49.78024, 102.32086);
+        const ZOOM: f32 = 0.5;
+        const FOV: f32 = 30.;
+        let size = MAXS - MINS;
+        // distance = 0.5 * zoom * largest extent / 0.268 (tan 15, as the original rounds it)
+        let distance = 0.5 * ZOOM * size.max_element() / 0.268;
+        let centre = vec3(distance, (MINS.y + MAXS.y) * 0.5, -(MINS.z + MAXS.z) * 0.5);
+        // Then the widget's fixed offset (0, -29, -43), and yaw 180 to face the view.
+        let origin = centre + vec3(0., -29., -43.);
+        let glass = Rect::new(356., 105., 231., 289.);
+        set_camera(&MirrorView {
+            matrix: glass_projection(glass, FOV)
+                * Mat4::look_at_rh(Vec3::ZERO, Vec3::X, Vec3::Z),
+            target: self.mirror_target.clone(),
         });
         clear_background(Color::new(0., 0., 0., 0.));
         self.material
-            .atmosphere(&crate::environment::Atmosphere::default(), eye);
-        crate::lighting::fixture_lights(if self.lightning > 0. {
-            vec![crate::lighting::Light {
-                position: vec3(-250., 300., -167.),
-                color: vec3(0.97, 0.97, 0.82),
-                radius: self.lightning,
-                only_models: false,
-                additive: false,
-                flare: false,
-            }]
-        } else {
-            vec![]
-        });
+            .atmosphere(&crate::environment::Atmosphere::default(), Vec3::ZERO);
+        // Two lights, both colour (0.972, 0.972, 0.824): a steady one behind her whose
+        // intensity pulses 1000 +- 300 at 0.5 Hz, and the lightning flash in front.
+        let time = get_time() as f32;
+        let color = vec3(0.972, 0.972, 0.824);
+        let light = |position, radius| crate::lighting::Light {
+            position,
+            color,
+            radius,
+            only_models: false,
+            additive: false,
+            flare: false,
+        };
+        let mut lights = vec![light(
+            centre + vec3(250., -300., -200.),
+            1000. + 300. * (time * std::f32::consts::PI).sin(),
+        )];
+        if self.lightning > 0. {
+            lights.push(light(centre + vec3(-250., 300., -200.), self.lightning));
+        }
+        crate::lighting::fixture_lights(lights);
+        // Bip01 Head follows the pointer: pitch 45 * (y / height - 0.5) and
+        // yaw 45 * (x / width - 0.8) degrees, over the whole screen.
+        let pointer = Canvas::new(screen_width(), screen_height())
+            .pointer(Vec2::from(mouse_position()))
+            / vec2(640., 480.);
+        self.mirror.watch(crate::facial::Watch::fixed(
+            (45. * (pointer.x - 0.8)).to_radians(),
+            (45. * (pointer.y - 0.5)).to_radians(),
+        ));
         self.material.bind();
         crate::lighting::without_grid(|| {
             self.mirror.draw_filtered(
                 "idle_stand_rocktoes",
-                get_time() as f32,
+                time,
                 true,
                 crate::skeletal::Transform {
-                    translation: Vec3::ZERO,
-                    rotation: Quat::from_rotation_z(-0.2),
+                    translation: origin,
+                    rotation: Quat::from_rotation_z(std::f32::consts::PI),
                 },
                 1.,
                 false,
@@ -2246,6 +2307,19 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mirror_view_is_the_original_full_screen_frustum_cut_to_the_glass() {
+        let glass = Rect::new(356., 105., 231., 289.);
+        let m = glass_projection(glass, 30.) * Mat4::look_at_rh(Vec3::ZERO, Vec3::X, Vec3::Z);
+        // A point at 640x480 screen position (sx, sy) of the original's fov 30/30 view.
+        let tan = 15f32.to_radians().tan();
+        let at = |sx: f32, sy: f32| vec3(100., -(sx - 320.) / 320. * tan * 100., -(sy - 240.) / 240. * tan * 100.);
+        for (sx, sy, u, v) in [(356., 105., -1., 1.), (587., 394., 1., -1.), (471.5, 249.5, 0., 0.)] {
+            let clip = m * at(sx, sy).extend(1.);
+            let ndc = clip.truncate() / clip.w;
+            assert!((ndc.x - u).abs() < 1e-4 && (ndc.y - v).abs() < 1e-4, "{sx},{sy}: {ndc}");
+        }
+    }
     #[test]
     #[ignore = "Requires local game data and a native graphics window"]
     fn settings_render_with_local_data() {

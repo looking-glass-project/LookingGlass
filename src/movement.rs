@@ -36,6 +36,9 @@ fn direction_ratio(wish: Vec2, view: Vec2, run: bool) -> f32 {
     }
 }
 pub(crate) const STEP_HEIGHT: f32 = 18.;
+/// Native step height (double 0x1015bdf0 = 31.0 in FUN_10048090 and PmoveSingle's final step-down).
+/// Only the downward follow uses it; step-up keeps the port's 18 that the route tests rely on.
+const STEP_DOWN: f32 = 31.;
 const GROUND_PROBE: f32 = 0.25;
 pub const GRAVITY: f32 = 800.;
 // Local Player jump event: half gravity in the ordinary, unpowered state.
@@ -671,7 +674,7 @@ impl Player {
         }
         // Only supported walking follows small downward steps; airborne players keep their arc.
         let distance = if was_ground && !jump {
-            STEP_HEIGHT + 2.
+            STEP_DOWN
         } else {
             GROUND_PROBE
         };

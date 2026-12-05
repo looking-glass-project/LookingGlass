@@ -40,7 +40,9 @@ pub const GRAVITY: f32 = 800.;
 // Local Player jump event: half gravity in the ordinary, unpowered state.
 // Horizontal acceleration and animation timing remain provisional.
 const JUMP_SPEED: f32 = GRAVITY * 0.5;
-const DEFAULT_GROUND_Z: f32 = 0.5;
+// Native PM_GroundTrace minimum walk normal (fgamex86 FUN_1004a5e0: float at 0x101639c8 = 0.7;
+// 0x101639cc = 0.98 on the slick/slide surface the Sanctum tunnel uses).
+const DEFAULT_GROUND_Z: f32 = 0.7;
 static MIN_GROUND_Z: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(DEFAULT_GROUND_Z.to_bits());
 /// Steepest walkable floor, as a normal's Z. A scripted slide (Centipede's Sanctum
@@ -53,6 +55,19 @@ pub fn reset_min_ground_z() {
 }
 fn ground_z() -> f32 {
     f32::from_bits(MIN_GROUND_Z.load(std::sync::atomic::Ordering::Relaxed))
+}
+/// Native steep-floor rule (FUN_1004a5e0): a floor under the walkable normal is still stood on
+/// when a 1-unit downward nudge cannot slide (wedged in a crease between faces); if the nudge
+/// slides off (leftover speed over 0.1 units per tick) it is a free slope and not walkable.
+fn walkable(world: &World, at: Vec3, normal: Vec3) -> bool {
+    if normal.z >= ground_z() {
+        return true;
+    }
+    if normal.z <= 0. {
+        return false;
+    }
+    let (_, v) = slide(world, at, -Vec3::Z / FIXED_DT, FIXED_DT, false);
+    v.length() <= 0.1 / FIXED_DT
 }
 /// Upright swimmer's shoulders are near 44 units; keep the eye just above water.
 pub const FLOAT_DEPTH: f32 = 44.;
@@ -442,7 +457,7 @@ impl Player {
         let ground = world.body_trace(self.feet, self.feet - Vec3::Z * 2.);
         self.grounded = !ground.start_solid
             && ground.fraction < 1.
-            && ground.normal.z >= ground_z()
+            && walkable(world, self.feet, ground.normal)
             && self.velocity.dot(ground.normal) <= 1.;
         if self.grounded {
             self.ground_normal = ground.normal;
@@ -482,7 +497,7 @@ impl Player {
             }
             world.traversal.push(self.feet, &mut self.velocity);
             crate::traversal::current::apply(&world.traversal.currents, world, self.feet, &mut self.velocity);
-            let (mut next, mut velocity) = slide(world, self.feet, self.velocity, FIXED_DT);
+            let (mut next, mut velocity) = slide(world, self.feet, self.velocity, FIXED_DT, false);
             let bank = world.body_trace(next, next - Vec3::Z * 2.);
             let supported = !bank.start_solid
                 && bank.fraction < 1.
@@ -591,15 +606,18 @@ impl Player {
         }
         let start = self.feet;
         let velocity = self.velocity;
-        let (mut next, mut next_velocity) = slide(world, start, velocity, FIXED_DT);
+        let (mut next, mut next_velocity) = slide(world, start, velocity, FIXED_DT, was_ground);
         if was_ground && horizontal.length_squared() > 0.1 {
             let up = world.body_trace(start, start + Vec3::Z * STEP_HEIGHT);
             if !up.start_solid && !up.all_solid && up.fraction > 0. {
                 let height = STEP_HEIGHT * up.fraction;
                 let raised = start + Vec3::Z * height;
-                let (step, step_velocity) = slide(world, raised, velocity, FIXED_DT);
+                let (step, step_velocity) = slide(world, raised, velocity, FIXED_DT, true);
                 let down = world.body_trace(step, step - Vec3::Z * (height + 2.));
-                if !down.start_solid && down.fraction < 1. && down.normal.z >= ground_z() {
+                if !down.start_solid
+                    && down.fraction < 1.
+                    && walkable(world, step - Vec3::Z * (height + 2.) * down.fraction, down.normal)
+                {
                     let step = step - Vec3::Z * (height + 2.) * down.fraction;
                     if (step - start).truncate().length_squared()
                         > (next - start).truncate().length_squared() + 0.0001
@@ -646,7 +664,7 @@ impl Player {
         let down = world.body_trace(self.feet, self.feet - Vec3::Z * distance);
         self.grounded = !down.start_solid
             && down.fraction < 1.
-            && down.normal.z >= ground_z()
+            && walkable(world, self.feet - Vec3::Z * distance * down.fraction, down.normal)
             && !jump
             && (was_ground || self.velocity.dot(down.normal) <= 1.);
         if self.grounded {
@@ -792,7 +810,7 @@ fn vec3_z(mut v: Vec3, z: f32) -> Vec3 {
     v
 }
 
-fn slide(world: &World, mut position: Vec3, mut velocity: Vec3, dt: f32) -> (Vec3, Vec3) {
+fn slide(world: &World, mut position: Vec3, mut velocity: Vec3, dt: f32, walking: bool) -> (Vec3, Vec3) {
     let mut remaining = dt;
     let mut normals = Vec::new();
     for _ in 0..5 {
@@ -809,6 +827,16 @@ fn slide(world: &World, mut position: Vec3, mut velocity: Vec3, dt: f32) -> (Vec
             break;
         }
         remaining *= 1. - hit.fraction;
+        let mut hit = hit;
+        // Native PM_SlideMove (FUN_10047950): while walking, a plane under the walkable normal
+        // acts as a vertical wall (z zeroed and renormalised), so Alice is not carried up a
+        // steep face and cannot ride its edge.
+        if walking && hit.normal.z > 0. && hit.normal.z < ground_z() {
+            let flat = vec3(hit.normal.x, hit.normal.y, 0.).normalize_or_zero();
+            if flat != Vec3::ZERO {
+                hit.normal = flat;
+            }
+        }
         if !normals.iter().any(|n: &Vec3| n.dot(hit.normal) > 0.9999) {
             normals.push(hit.normal);
         }
@@ -1125,7 +1153,7 @@ mod tests {
                 let start = origin - vec3(0., 0., 60.);
                 let mut feet = start;
                 for _ in 0..120 {
-                    (feet, _) = slide(&world, feet, Vec3::Z * 178.88544, FIXED_DT);
+                    (feet, _) = slide(&world, feet, Vec3::Z * 178.88544, FIXED_DT, false);
                     assert!(world.body_clear(feet), "Ceiling penetrated at {feet:?}");
                 }
                 assert!((feet-start).truncate().length() > 8.,

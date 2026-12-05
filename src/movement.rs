@@ -680,6 +680,7 @@ impl Player {
             }
         }
         self.immersion = Immersion::sample(world, self.feet);
+        record_debug(world, self);
     }
     pub fn climbing(&self) -> bool {
         self.climb.is_some()
@@ -803,6 +804,28 @@ impl Player {
             self.velocity = Vec3::ZERO;
         }
     }
+}
+thread_local! {
+    static DEBUG: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+/// Movement row for the FPS counter's Debug mode: grounded flag, the floor normal under the
+/// feet, the real distance to the floor, and the walkable/steep call for that floor.
+pub fn debug_row() -> String {
+    DEBUG.with(|d| d.borrow().clone())
+}
+fn record_debug(world: &World, p: &Player) {
+    let down = world.body_trace(p.feet, p.feet - Vec3::Z * 64.);
+    let (gap, n) = if down.start_solid { (0., Vec3::ZERO) } else { (64. * down.fraction, down.normal) };
+    let row = format!(
+        "move {} gap {:.2} floor nz {:.2} ({:.2},{:.2}) walk {} gn {:.2} v {:.0},{:.0},{:.0}",
+        if p.grounded { "GROUND" } else { "AIR" },
+        gap,
+        n.z, n.x, n.y,
+        down.fraction < 1. && n.z >= ground_z(),
+        p.ground_normal.z,
+        p.velocity.x, p.velocity.y, p.velocity.z
+    );
+    DEBUG.with(|d| *d.borrow_mut() = row);
 }
 fn zero(n: &f32) -> bool {
     *n == 0.

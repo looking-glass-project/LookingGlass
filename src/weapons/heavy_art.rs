@@ -57,7 +57,7 @@ impl BeamRig {
             core,
         })
     }
-    fn draw(&mut self, outer: &mut Prop, source: Transform, end: Vec3, time: f32, camera: Vec3) {
+    fn draw(&mut self, outer: &mut Prop, source: Transform, end: Vec3, time: f32, _camera: Vec3) {
         let length = source.translation.distance(end);
         if length < 0.01 {
             return;
@@ -137,32 +137,10 @@ impl BeamRig {
                 crate::render_fx::skin_effect(mesh, time, 1.);
             }
         }
-        // From the shoulder camera the narrow, cutout cone is viewed nearly
-        // end-on. Keep a continuous, camera-facing core between the same two
-        // collision endpoints, using the original purple beam texture.
-        let axis = (end - source.translation) / length;
-        let side = axis
-            .cross(camera - source.translation.lerp(end, 0.5))
-            .try_normalize()
-            .unwrap_or(rotation * Vec3::X)
-            * 2.;
-        let scroll = time * -2.;
-        let vertices = [
-            (source.translation - side, vec2(0., scroll)),
-            (end - side, vec2(0., scroll + length / 128.)),
-            (end + side, vec2(1., scroll + length / 128.)),
-            (source.translation + side, vec2(1., scroll)),
-        ]
-        .into_iter()
-        .map(|(position, uv)| Vertex {
-            position, uv, normal: Vec4::ZERO, color: [255; 4],
-        })
-        .collect();
-        crate::render_fx::effect(&Mesh {
-            vertices,
-            indices: vec![0, 1, 2, 0, 2, 3],
-            texture: self.core.meshes.first().and_then(|m| m.texture.clone()),
-        }, crate::materials::Blend::AlphaAdd);
+        // Native draws only the fx_beam pieces (EyestaffBeam: two blue orbiting
+        // strands and the +skin2 purple core, whose eyebeam5 stage is alphatest
+        // >= 0.9). No extra camera-facing ribbon: it made the beam a solid,
+        // over-wide purple line.
     }
 }
 pub(super) struct Art {
@@ -229,11 +207,8 @@ impl Art {
         }
         templates[0].orient_velocity("spiral");
         templates[0].orient_velocity("pulsetest");
-        // Hundreds of overlapping charge sprites otherwise cover the entire
-        // beam at the gameplay camera distance. Keep their travel and cadence,
-        // reducing only the billboard size and accumulated brightness.
-        templates[0].resize(0.2);
-        templates[0].attenuate(0.45);
+        // fx_eyestaff_charge is drawn at its authored size and brightness: native
+        // shows a full sparkle cloud on the staff while charging.
         // fx_eyestaff_charge `splash` anim: `entry originspawn` of 200 meta
         // sprites when the beam ignites (posted 2.15 s after the attack starts).
         templates.push(

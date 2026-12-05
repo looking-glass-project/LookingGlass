@@ -602,7 +602,12 @@ impl Actions {
                     anchors: None,
                     pose: if fire && attack {
                         let sample = self.clips[p.clip].sample(p.time, false);
-                        let incoming = if self.selected == 4 && p.clip == 12 {
+                        // A held Staff middle loop wraps its clock every 0.25 s; only its
+                        // first entry blends in, or each wrap snaps back toward the
+                        // pose captured when the hold began (a 4 Hz twitch).
+                        let incoming = if (self.selected == 4 && p.clip == 12)
+                            || p.stage == Stage::Sustain
+                        {
                             1.
                         } else {
                             (p.time / 0.08).min(1.)
@@ -664,7 +669,9 @@ impl Actions {
         events.blade_return = std::mem::take(&mut self.return_pending);
         self.pose = base.to_vec();
         if let Some(play) = &self.playing {
-            let incoming = if self.selected == 4 && play.clip == 12 {
+            let incoming = if (self.selected == 4 && play.clip == 12)
+                || play.stage == Stage::Sustain
+            {
                 1.
             } else {
                 (play.time / 0.08).min(1.)

@@ -1168,13 +1168,18 @@ impl State {
                         }
                     }
                     if d.time >= timing.duration {
+                        // c_demonking.st: MELEE -> MELEE_CONTINUE needs CAN_SEE_ENEMY and RANGE 135,
+                        // else MELEE_ABORT; CHARGE_ATTACK_END -> MELEE needs sight and RANGE 120;
+                        // RANGE_ATTACK -> MELEE needs only RANGE 120. RANGE is origin distance.
                         let next = if d.kind == 2 && d.phase == Phase::Melee {
-                            if sees && gap < 135. {
+                            if sees && range < 135. {
                                 Phase::Follow
                             } else {
                                 Phase::Recover
                             }
-                        } else if d.phase == Phase::ChargeHit && gap < 120. {
+                        } else if d.kind == 2 && d.phase == Phase::ChargeHit && sees && range < 120. {
+                            Phase::Melee
+                        } else if d.kind == 2 && matches!(d.phase, Phase::Ice | Phase::Ranged) && range < 120. {
                             Phase::Melee
                         } else {
                             Phase::Move

@@ -1459,6 +1459,14 @@ impl Character {
         }
     }
     /// World-space displacement from the idle clip's root deltas since the last call.
+    /// The idle gesture's own root motion moved the feet. It must not count as walking: on a
+    /// slope the controller leaves a residual velocity above 1 u/s for a tick, and the gesture's
+    /// ~24 u/s step then selected a gait, which ended the gesture as "not idle".
+    pub fn gesture_moved(&mut self, applied: Vec3) {
+        if let Some(feet) = &mut self.animator.last_feet {
+            *feet += applied;
+        }
+    }
     pub fn take_gesture_travel(&mut self) -> Vec3 {
         let local = self.acting.take_travel();
         let (sin, cos) = self.facing.sin_cos();

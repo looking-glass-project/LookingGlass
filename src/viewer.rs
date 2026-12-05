@@ -2699,6 +2699,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                 let hit = scene.world.body_trace(player.feet, player.feet + step);
                 if !hit.start_solid {
                     player.feet += step * hit.fraction;
+                    alice.gesture_moved(step * hit.fraction);
                 }
             }
         }

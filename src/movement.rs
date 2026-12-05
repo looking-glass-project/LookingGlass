@@ -460,7 +460,7 @@ impl Player {
         self.grounded = !ground.start_solid
             && ground.fraction < 1.
             && walkable(world, self.feet, ground.normal)
-            && self.velocity.dot(ground.normal) <= 1.;
+            && !kickoff(self.velocity, ground.normal);
         if self.grounded {
             self.ground_normal = ground.normal;
         }
@@ -680,7 +680,7 @@ impl Player {
             && down.fraction < 1.
             && walkable(world, self.feet - Vec3::Z * distance * down.fraction, down.normal)
             && !jump
-            && (was_ground || self.velocity.dot(down.normal) <= 1.);
+            && (was_ground || !kickoff(self.velocity, down.normal));
         if self.grounded {
             self.feet -= Vec3::Z * distance * down.fraction;
             self.ground_normal = down.normal;
@@ -838,6 +838,12 @@ fn record_debug(world: &World, p: &Player) {
         p.velocity.x, p.velocity.y, p.velocity.z
     );
     DEBUG.with(|d| *d.borrow_mut() = row);
+}
+/// Native "kickoff" (FUN_1004a5e0): only a rising body (vz > 0) moving off the floor faster than
+/// 10 units/s along its normal (float at 0x1015caa0) leaves the ground. A falling or level body
+/// stays grounded, which keeps downhill running glued to the floor across small angle changes.
+fn kickoff(velocity: Vec3, normal: Vec3) -> bool {
+    velocity.z > 0. && velocity.dot(normal) > 10.
 }
 fn zero(n: &f32) -> bool {
     *n == 0.

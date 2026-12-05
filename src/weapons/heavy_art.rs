@@ -99,7 +99,10 @@ impl BeamRig {
                 .fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), p| {
                     (low.min(p.z), high.max(p.z))
                 });
-            let phase = time * 6. + lane as f32 * 3.1;
+            // EyestaffBeam think (fgamex86 0x10070c50): orbiting segment i sits
+            // at angle i * 0.666 + level.time * 6.0 rad, radius 5. The two lanes
+            // trail each other by 0.666 rad rather than sitting on opposite sides.
+            let phase = time * 6. + lane as f32 * 0.666;
             let orbit = if lane < 2 {
                 vec3(phase.sin(), phase.cos(), 0.) * 5.
             } else {

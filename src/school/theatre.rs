@@ -22,8 +22,8 @@ pub(super) fn steam(i: usize, t: f32) -> bool {
         _ => (16.95..18.45).contains(&t) || (31.3..33.4).contains(&t),
     }
 }
-pub(super) fn child_clip(i: usize, t: f32) -> (&'static str, f32) {
-    let cues: &[(f32, &str)] = match i {
+fn child_cues(i: usize) -> &'static [(f32, &'static str)] {
+    match i {
         0 => &[
             (0., "idle01"),
             (13.95, "idle03"),
@@ -38,9 +38,101 @@ pub(super) fn child_clip(i: usize, t: f32) -> (&'static str, f32) {
             (43.6, "idle_reg_swipe"),
         ],
         _ => &[(0., "idle01"), (16.95, "idle06")],
-    };
-    let &(at, clip) = cues.iter().rev().find(|(at, _)| t >= *at).unwrap();
+    }
+}
+pub(super) fn child_clip(i: usize, t: f32) -> (&'static str, f32) {
+    let &(at, clip) = child_cues(i).iter().rev().find(|(at, _)| t >= *at).unwrap();
     (clip, t - at)
+}
+
+/// The theatre's `insane_actor1..3`.
+const CHILD_MODELS: [&str; 3] = ["c_insanechild_spikes", "c_insanechild_brain", "c_insanechild_vise"];
+/// The client sound each scripted clip carries in its TIKI. `anim` leaves a clip
+/// looping, so the sound repeats every cycle until the next `anim`, and after the
+/// scene the children keep their last clips. Clock keys are per child and clip,
+/// so a newly started clip plays its frame-zero sound.
+const CHILD_SOUNDS: &[(usize, &str, &str, &[(f32, &str)])] = &[
+    (0, "idle03", "insane_actor1 idle03", &[(0., "sound/character/insane_children/idle03.wav")]),
+    (
+        0,
+        "antictrans_antic01",
+        "insane_actor1 antictrans_antic01",
+        &[(0., "sound/character/insane_children/antic01.wav")],
+    ),
+    (
+        1,
+        "idle_reg_swipe",
+        "insane_actor2 idle_reg_swipe",
+        &[(0., "sound/character/insane_children/idle_reg_swipe.wav")],
+    ),
+    (
+        1,
+        "idle_reg_tick",
+        "insane_actor2 idle_reg_tick",
+        &[(0., "sound/character/insane_children/idle_reg_tick.wav")],
+    ),
+    (2, "idle06", "insane_actor3 idle06", &[(0., "sound/character/insane_children/idle06.wav")]),
+];
+pub(super) struct ChildSound {
+    pub child: usize,
+    pub clip: &'static str,
+    pub key: &'static str,
+    pub cues: &'static [(f32, &'static str)],
+    /// The sound's frame time within the clip.
+    pub at: f32,
+    pub period: f32,
+}
+/// Check every theatre clip's TIKI sound against `CHILD_SOUNDS` and time it.
+pub(super) fn child_sounds(assets: &mut Assets) -> Result<Vec<ChildSound>> {
+    use crate::animation_events::{Command, When};
+    let mut out = Vec::new();
+    for (child, model) in CHILD_MODELS.into_iter().enumerate() {
+        let path = format!("models/{model}.tik");
+        let def = crate::skeletal::Definition::load(assets, &path)?;
+        let rig = crate::skeletal::Skeleton::parse(&assets.read(&format!("{}/{}", def.path, def.model))?)?;
+        let events = crate::animation_events::Model::load(assets, &path)?;
+        let mut clips: Vec<&str> = Vec::new();
+        for &(_, clip) in child_cues(child) {
+            if !clips.contains(&clip) {
+                clips.push(clip);
+            }
+        }
+        for clip in clips {
+            let sounds: Vec<_> = events
+                .clips
+                .get(clip)
+                .into_iter()
+                .flatten()
+                .filter_map(|e| match &e.command {
+                    Command::Sound { path, .. } => Some((e.when, path.as_str())),
+                    _ => None,
+                })
+                .collect();
+            let known = CHILD_SOUNDS.iter().find(|s| s.0 == child && s.1 == clip);
+            let Some(&(_, clip, key, cues)) = known else {
+                ensure!(sounds.is_empty(), "Unlisted theatre child sound in {model} {clip}");
+                continue;
+            };
+            let [(When::Frame(frame), path)] = sounds[..] else {
+                anyhow::bail!("Theatre child {model} {clip} sound changed");
+            };
+            ensure!(path == cues[0].1, "Theatre child {model} {clip} plays {path}");
+            let file = def.animations.get(clip).context("Theatre child clip missing")?;
+            let a = crate::skeletal::Animation::parse(
+                &assets.read(&format!("{}/{}", def.path, file))?,
+                rig.bones.len(),
+            )?;
+            out.push(ChildSound {
+                child,
+                clip,
+                key,
+                cues,
+                at: frame as f32 * a.frame_time,
+                period: a.duration(),
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// Distance-driven navigation through reviewed BSP stair nodes. Floor projection
@@ -180,5 +272,28 @@ impl Data {
             );
         }
         watch
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires LOOKING_GLASS_TEST_DATA"]
+    fn theatre_children_sounds_match_their_tiki_frames() {
+        let base = std::env::var_os("LOOKING_GLASS_TEST_DATA").unwrap();
+        let mut assets = Assets::open(std::path::Path::new(&base)).unwrap();
+        let sounds = child_sounds(&mut assets).unwrap();
+        let expected = [
+            (0, "idle03", 0., 2.2),
+            (0, "antictrans_antic01", 0., 0.9),
+            (1, "idle_reg_swipe", 0., 1.35),
+            (1, "idle_reg_tick", 0.7, 1.35),
+            (2, "idle06", 0., 2.3),
+        ];
+        assert_eq!(sounds.len(), expected.len());
+        for (s, (c, n, a, p)) in sounds.iter().zip(expected) {
+            assert!(s.child == c && s.clip == n && (s.at - a).abs() < 1e-4 && (s.period - p).abs() < 1e-3, "{n}");
+        }
     }
 }

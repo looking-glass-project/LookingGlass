@@ -251,6 +251,7 @@ impl School {
         clocks: &mut Vec<crate::audio::world::Clock>,
     ) {
         self.return_sound(loops, clocks);
+        self.theatre_child_sounds(clocks);
         loops.push(crate::audio::LoopCue {
             id: 1002,
             path: "sound/world/mover/flapping_door_loop.wav",

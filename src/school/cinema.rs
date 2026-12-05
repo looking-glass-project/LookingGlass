@@ -97,6 +97,7 @@ pub struct Data {
     guard_speed: f32,
     platforms: BTreeMap<usize, usize>,
     camera_world: World,
+    child_sounds: Vec<theatre::ChildSound>,
 }
 impl Data {
     pub fn load(assets: &mut Assets, map: &Bsp) -> Result<Self> {
@@ -284,6 +285,7 @@ impl Data {
             guard_speed: speed(assets, "cardguard_diamond", "run")?,
             platforms,
             camera_world: world,
+            child_sounds: theatre::child_sounds(assets)?,
         })
     }
     fn performance_camera2(&self) -> f32 {
@@ -338,6 +340,38 @@ impl Data {
     }
 }
 impl School {
+    /// Scene time of the theatre's three children. They remain in the room after
+    /// the camera and dialogue end.
+    fn theatre_child_time(&self) -> f32 {
+        let s = self.first_cinema.as_ref();
+        let theatre = s.and_then(|s| s.beat) == Some(Beat::Theatre);
+        if self.theatre && !theatre {
+            s.and_then(|s| s.cast_time).unwrap_or(theatre::END)
+        } else if theatre {
+            s.map_or(self.clock, |s| s.time)
+        } else {
+            0.
+        }
+    }
+    /// The theatre children's clip sounds, until the book cinematic removes them.
+    pub(super) fn theatre_child_sounds(&self, clocks: &mut Vec<crate::audio::world::Clock>) {
+        let Some(d) = self.cinema_data.as_ref().filter(|_| !self.recipe) else {
+            return;
+        };
+        let time = self.theatre_child_time();
+        for c in &d.child_sounds {
+            let (clip, at) = theatre::child_clip(c.child, time);
+            if clip == c.clip {
+                clocks.push(crate::audio::world::Clock {
+                    key: c.key,
+                    time: at - c.at,
+                    period: Some(c.period),
+                    origin: d.child_pose(c.child, time).translation,
+                    cues: c.cues,
+                });
+            }
+        }
+    }
     pub fn configure_cinema(&mut self, assets: &mut Assets, map: &Bsp) -> Result<()> {
         if !self.returning {
             self.cinema_data = Some(Data::load(assets, map)?);
@@ -965,14 +999,7 @@ impl Art {
         if school.recipe {
             return;
         }
-        // These actors remain in the room after the camera and dialogue end.
-        let child_time = if completed {
-            s.and_then(|s| s.cast_time).unwrap_or(theatre::END)
-        } else if theatre {
-            t
-        } else {
-            0.
-        };
+        let child_time = school.theatre_child_time();
         for i in 0..3 {
             if theatre && i == 0 && (33.3..33.4).contains(&t) {
                 continue;

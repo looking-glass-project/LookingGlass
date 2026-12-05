@@ -1,5 +1,6 @@
 //! Placed, animated characters with bounded local reactions. No original AI/scripts run.
 mod ambient;
+mod pupil;
 pub(crate) mod attack_fx;
 mod garden;
 pub(crate) fn garden_check(a:&mut Assets)->Result<()> { garden::check(a) }
@@ -365,6 +366,8 @@ struct Data {
     talk_variants: Vec<String>,
     friendly: bool,
     combat: Option<Timing>,
+    /// The native IDLE loop of a placed insane child (`ai/c_insanechild.st`).
+    pupil: Option<pupil::Art>,
     /// Attachment tag bones whose stored rotations were renormalised on load.
     off_norm_tags: BTreeSet<String>,
 }
@@ -385,7 +388,9 @@ impl Data {
         let path = format!("models/{name}.tik");
         let def = Definition::load(assets, &path)?;
         ensure!(!def.model.is_empty(), "NPC requires a skeleton: {name}");
-        let meta = metadata(&String::from_utf8_lossy(&assets.read(&path)?))?;
+        let text = String::from_utf8_lossy(&assets.read(&path)?).into_owned();
+        let meta = metadata(&text)?;
+        let pupil = pupil::Art::load(assets, &text, &def)?;
         let skeleton = Skeleton::parse(&assets.read(&format!("{}/{}", def.path, def.model))?)?;
         let idle = [
             "idle",
@@ -440,6 +445,9 @@ impl Data {
         }
         let talk_variants = family(&def, &greeting);
         names.extend(idle_variants.iter().chain(&talk_variants).cloned());
+        if let Some(p) = &pupil {
+            names.extend(p.clips().map(str::to_owned));
+        }
         names.extend(
             ["talkbegin", "talkend"]
                 .into_iter()
@@ -632,6 +640,7 @@ impl Data {
             talk_variants,
             friendly,
             combat,
+            pupil,
             off_norm_tags,
         })
     }
@@ -1636,9 +1645,9 @@ struct Actor {
     watch: crate::facial::Watch,
     #[serde(skip)]
     mouth: f32,
-    /// Seconds until an idle insane child's next cry (`snd_idle`); the original redraws it every 10-40 s.
-    #[serde(skip)]
-    laugh: f32,
+    /// Native IDLE loop and chatter of a placed insane child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pupil: Option<pupil::Idle>,
     story_visible: bool,
     speaking: bool,
     #[serde(default)]
@@ -1931,6 +1940,8 @@ pub struct Npcs {
     imp_debris: Vec<Prop>,
     chess_ambushes: Vec<chess_spawns::Ambush>,
     pupil_path: Vec<Vec3>,
+    /// Placed insane children with a `target`: their idle behavior follows that path.
+    pathed_pupils: Vec<Vec3>,
     companion_routes: companions::Routes,
     scene_hidden: BTreeSet<String>,
     owns_village: bool,
@@ -2162,6 +2173,9 @@ impl Npcs {
             a.clock = clock;
             a.resident = resident;
             a.model = model;
+            // An unusable saved idle loop restarts instead of failing the load.
+            let art = self.models[a.model].data.pupil.as_ref();
+            a.pupil = a.pupil.take().filter(|p| art.is_some_and(|art| p.valid(art)));
             matched.insert(index);
         }
         for (index, actor) in self.actors.iter_mut().enumerate() {
@@ -2434,7 +2448,7 @@ impl Npcs {
                     speaking: false,
                     ending_talk: false,
                     mouth: 0.,
-                    laugh: 0.,
+                    pupil: None,
                     model,
                     clock: (s.model == crate::clockwork::MODEL
                         && !preview
@@ -2594,6 +2608,7 @@ impl Npcs {
                 Vec::new()
             },
             pupil_path: ambient::path(map, name, entry)?,
+            pathed_pupils: pupil::pathed(map),
             companion_routes: companions::Routes::load(map, name)?,
             scene_hidden: BTreeSet::new(),
             owns_village: name == "gvillage",
@@ -2995,62 +3010,73 @@ impl Npcs {
             } else {
                 actor.tick(dt, world, eye);
             }
-            // The insane children's footsteps, fidget cries and swipes are authored as
-            // client-side events on their clips; nothing else plays them.
-            if actor.spawn.model.starts_with("c_insanechild")
-                && actor.time > before
-                && (actor.position() - eye).length_squared() < 1600. * 1600.
-            {
+            if actor.spawn.model.starts_with("c_insanechild") && actor.time > before {
                 let d = &self.models[actor.model].data;
-                let idle = actor
-                    .spawn
-                    .animation
-                    .as_ref()
-                    .filter(|n| d.clips.contains_key(*n))
-                    .unwrap_or(&d.idle);
-                let idle = if let Some(g) = &actor.guide {
-                    g.clip()
-                } else if actor.walk.is_some() {
-                    "walk"
-                } else {
-                    idle
-                };
-                // The original's idle behavior draws `snd_idle1..3` at a random 10-40 s while
-                // the child is not following a path.
-                if actor.walk.is_none() && actor.guide.is_none() && !actor.spawn.model.contains("runner") {
-                    if actor.laugh <= 0. {
-                        let seed = (actor.spawn.origin.x * 7.3 + actor.spawn.origin.y * 3.1 + actor.time * 91.7).to_bits();
-                        let r = |k: u32| (seed.wrapping_mul(2654435761).rotate_left(k) % 10_000) as f32 / 10_000.;
-                        if actor.laugh < 0. || actor.time == 0. {
-                            let n = 1 + (r(5) * 3.) as u32 % 3;
-                            feedback.cue_sounds.push((
-                                format!("sound/character/insane_children/idle{n}.wav"),
-                                actor.position(),
-                            ));
-                        }
-                        actor.laugh = 10. + r(11) * 30.;
-                    }
-                    actor.laugh -= dt;
-                    if actor.laugh == 0. { actor.laugh = -1e-3; }
-                }
+                let near = (actor.position() - eye).length_squared() < 1600. * 1600.;
                 let talking = actor.greeting > 0. || actor.speaking;
-                let (_, was_clip, was, _) = d.performance(idle, talking, actor.ending_talk, before);
-                let (_, clip, now, looping) = d.performance(idle, talking, actor.ending_talk, actor.time);
-                let fresh = was_clip != clip || now < was;
-                let animation = &d.clips[&clip];
-                for command in d.events.between(
-                    &clip,
-                    crate::animation_events::Span {
-                        start: if fresh { 0. } else { was },
-                        end: now,
-                        duration: animation.duration(),
-                        frame_time: animation.frame_time,
-                        looping,
-                        entered: fresh,
-                    },
-                ) {
-                    if let crate::animation_events::Command::Sound { path, .. } = command {
-                        feedback.cue_sounds.push((path.clone(), actor.position()));
+                let native = d.pupil.as_ref().filter(|_| {
+                    actor.walk.is_none()
+                        && actor.spawn.animation.is_none()
+                        && !talking
+                        && !self.pathed_pupils.iter().any(|p| p.distance(actor.spawn.origin) < 1.)
+                });
+                if let Some(art) = native {
+                    // The original's IDLE / IDLE_TICK / IDLE_SWIPE loop and `snd_idle` chatter.
+                    let seed = actor.spawn.origin.x.to_bits() ^ actor.spawn.origin.y.to_bits().rotate_left(16)
+                        ^ actor.spawn.origin.z.to_bits().rotate_left(8);
+                    let pupil = actor.pupil.get_or_insert_with(|| pupil::Idle::new(seed, art));
+                    let (played, cry) = pupil.advance(dt, art, |c| d.clips[c].duration());
+                    if near {
+                        for s in played {
+                            let animation = &d.clips[&s.clip];
+                            for command in d.events.between(
+                                &s.clip,
+                                crate::animation_events::Span {
+                                    start: s.start,
+                                    end: s.end,
+                                    duration: animation.duration(),
+                                    frame_time: animation.frame_time,
+                                    looping: true,
+                                    entered: s.entered,
+                                },
+                            ) {
+                                if let crate::animation_events::Command::Sound { path, .. } = command {
+                                    feedback.cue_sounds.push((path.clone(), actor.position()));
+                                }
+                            }
+                        }
+                        if let Some(path) = cry {
+                            feedback.cue_sounds.push((path, actor.position()));
+                        }
+                    }
+                } else if near {
+                    // Scripted, walking or talking children: their clip events only. The
+                    // idle behavior never chatters while it follows a path.
+                    let idle = actor
+                        .spawn
+                        .animation
+                        .as_ref()
+                        .filter(|n| d.clips.contains_key(*n))
+                        .unwrap_or(&d.idle);
+                    let idle = if actor.walk.is_some() { "walk" } else { idle };
+                    let (_, was_clip, was, _) = d.performance(idle, talking, actor.ending_talk, before);
+                    let (_, clip, now, looping) = d.performance(idle, talking, actor.ending_talk, actor.time);
+                    let fresh = was_clip != clip || now < was;
+                    let animation = &d.clips[&clip];
+                    for command in d.events.between(
+                        &clip,
+                        crate::animation_events::Span {
+                            start: if fresh { 0. } else { was },
+                            end: now,
+                            duration: animation.duration(),
+                            frame_time: animation.frame_time,
+                            looping,
+                            entered: fresh,
+                        },
+                    ) {
+                        if let crate::animation_events::Command::Sound { path, .. } = command {
+                            feedback.cue_sounds.push((path.clone(), actor.position()));
+                        }
                     }
                 }
             }
@@ -3625,12 +3651,24 @@ impl Npcs {
             } else {
                 idle
             };
-            let (mut local, clip, at, looping) = d.performance(
-                idle,
-                actor.greeting > 0. || actor.speaking,
-                actor.ending_talk,
-                actor.time,
-            );
+            let talking = actor.greeting > 0. || actor.speaking;
+            let native = actor
+                .pupil
+                .as_ref()
+                .filter(|_| actor.walk.is_none() && !talking && d.pupil.is_some());
+            let (mut local, clip, at, looping) = if let Some(p) = native {
+                let (clip, at, blend) = p.pose();
+                let mut pose = d.clips[clip].sample(at, true);
+                if let Some((from, weight)) = blend {
+                    let from = &d.clips[from];
+                    for (p, old) in pose.iter_mut().zip(from.sample(from.duration(), false)) {
+                        *p = old.blend(*p, weight);
+                    }
+                }
+                (pose, clip.to_owned(), at, true)
+            } else {
+                d.performance(idle, talking, actor.ending_talk, actor.time)
+            };
             actor.watch.apply(&d.skeleton, &mut local);
             let animation = &d.clips[&clip];
             let visual = d.events.visual(
@@ -4444,7 +4482,7 @@ mod tests {
             speaking: false,
             ending_talk: false,
             mouth: 0.,
-            laugh: 0.,
+            pupil: None,
             model: 0,
             spawn: Spawn {
                 resident_spawn: None,

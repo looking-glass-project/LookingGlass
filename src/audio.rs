@@ -428,6 +428,22 @@ struct Clip {
     samples: Arc<[f32]>,
     rate: u32,
 }
+/// Seconds of a sound file, as the original's `gi.SoundLength`.
+pub fn length(assets: &mut Assets, path: &str) -> Result<f32> {
+    let clip = decode_clip(assets.read(path)?)?;
+    Ok(clip.samples.len() as f32 / clip.rate as f32)
+}
+/// Volume the original's TIKI files give a sound everywhere they play it.
+fn authored_volume(path: &str) -> f32 {
+    match path.strip_prefix("sound/character/insane_children/") {
+        // `Chatter("snd_idle", 1, 1, CHAN_VOICE)` plays the alias at full volume.
+        Some("idle1.wav" | "idle2.wav" | "idle3.wav") => 1.,
+        // Every insane child TIKI: `sound ... 0 .4 128` for the swipe, `.6` otherwise.
+        Some("idle_reg_swipe.wav") => 0.4,
+        Some(_) => 0.6,
+        None => 1.,
+    }
+}
 fn decode_clip(data: Vec<u8>) -> Result<Clip> {
     let decoder = Decoder::new(Cursor::new(data))?;
     let channels = decoder.channels() as usize;
@@ -1125,7 +1141,7 @@ impl Audio {
                 "sound/weapon/blunderbuss/bb_fire.wav" => 0.3,
                 "sound/weapon/staff/charge_off.wav" => 0.6,
                 "sound/weapon/staff/liftoff.wav" | "sound/weapon/staff/explode1.wav" => 0.5,
-                _ => 1.,
+                path => authored_volume(&path.replace('\\', "/").to_lowercase()),
             };
         if self.playback.is_some() && self.pending.len() < 128 && !path.is_empty() {
             self.pending.push(Request {

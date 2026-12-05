@@ -460,6 +460,15 @@ impl Acting {
     pub fn take_travel(&mut self) -> Vec3 {
         std::mem::take(&mut self.travel)
     }
+    /// Native FUN_100b16b0 zeroes the head and spine controllers while the legs play an anim whose
+    /// tik line carries `default_angles` (flag 8): every idle, gesture, talk and weep clip, but not
+    /// `ready_2_base01` or the pain clips.
+    pub fn default_angles(&self) -> bool {
+        match &self.state.current {
+            Some(p) => !p.clip.starts_with("pain_") && !p.clip.starts_with("ready_2_base"),
+            None => self.state.idle >= 25.,
+        }
+    }
     pub fn camera_idle(&self) -> bool {
         match &self.state.current {
             Some(p) => !p.clip.starts_with("talk_") && !p.clip.starts_with("pain_"),

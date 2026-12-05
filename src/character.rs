@@ -961,7 +961,7 @@ impl Character {
     /// the remaining quarter of the pitch. Angles rotate about the model's left/up axes at the
     /// bone, so the rotation is conjugated by the parent's global pose.
     fn apply_view_controllers(&mut self) {
-        if self.view_pitch == 0. && self.spine_yaw == 0. {
+        if (self.view_pitch == 0. && self.spine_yaw == 0.) || self.acting.default_angles() {
             return;
         }
         let pitch = self.view_pitch.clamp(-89., 89.);

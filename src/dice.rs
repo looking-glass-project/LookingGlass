@@ -1600,6 +1600,11 @@ impl Art {
             flare: false,
         });
         // The lens flares on the rift are removed 4.9 s after it opens (event 0x101b8248).
+        let demon = state
+            .demon
+            .iter()
+            .filter(|d| d.phase != Phase::Dead)
+            .flat_map(|d| self.puppets[d.kind].effect_lights());
         state
             .glows
             .iter()
@@ -1614,6 +1619,7 @@ impl Art {
                 flare: false,
             })
             .chain(waiting)
+            .chain(demon)
             .collect()
     }
 }

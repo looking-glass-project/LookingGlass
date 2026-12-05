@@ -1366,6 +1366,10 @@ pub struct Attached {
     age: f32,
 }
 impl Attached {
+    /// Dynamic lights of this instance's enabled emitters (from the tiki's `dlight`).
+    pub(crate) fn lights(&self) -> Vec<crate::lighting::Light> {
+        self.steam.lights()
+    }
     /// Begin another instance of an effect without reusing old world-space births.
     pub(crate) fn restart(&mut self) {
         self.births.clear();

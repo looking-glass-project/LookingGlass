@@ -870,6 +870,10 @@ impl Puppet {
             self.0.meshes[i] = mesh;
         }
     }
+    /// `dlight` emitters of the model's own tiki (the demon king's 300-unit red originemitter).
+    pub(crate) fn effect_lights(&self) -> Vec<crate::lighting::Light> {
+        self.0.own_effect.as_ref().map_or_else(Vec::new, |e| e.lights())
+    }
     pub fn mouth(&mut self, amount: f32) {
         self.2 = amount;
     }

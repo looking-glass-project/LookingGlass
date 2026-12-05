@@ -57,12 +57,16 @@ impl BeamRig {
             core,
         })
     }
-    fn draw(&mut self, outer: &mut Prop, source: Transform, end: Vec3, time: f32, _camera: Vec3) {
-        let length = source.translation.distance(end);
+    /// `reach` scales length and width: fgamex86 0x10070f70 sets Bone01 to trace fraction *
+    /// 2000 / 200, times a further 1.5 for the Eye Staff primary beam (the part past the
+    /// impact point is hidden by the world).
+    fn draw(&mut self, outer: &mut Prop, source: Transform, end: Vec3, time: f32, reach: f32) {
+        let length = source.translation.distance(end) * reach;
         if length < 0.01 {
             return;
         }
-        let rotation = Quat::from_rotation_arc(Vec3::Z, (end - source.translation) / length);
+        let rotation =
+            Quat::from_rotation_arc(Vec3::Z, (end - source.translation).normalize_or_zero());
         // Two orbiting blue beams and the purple core are visible in the
         // original setup. Root scaling stretches the body; the distal
         // controller cancels that scale so the end cap keeps its size.
@@ -99,12 +103,13 @@ impl BeamRig {
                 .fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), p| {
                     (low.min(p.z), high.max(p.z))
                 });
-            // EyestaffBeam think (fgamex86 0x10070c50): orbiting segment i sits
-            // at angle i * 0.666 + level.time * 6.0 rad, radius 5. The two lanes
-            // trail each other by 0.666 rad rather than sitting on opposite sides.
-            let phase = time * 6. + lane as f32 * 0.666;
+            // fgamex86 0x10070f70: piece i < 2 is attached with offset
+            // (sin a * 5, 0, cos a * 5), a = i * 3.1 + level.time * 6. cgamex86 0x3001f360
+            // adds that offset to the attached origin in world axes, so the whole piece
+            // shifts rigidly in the world X/Z plane (Z up).
+            let angle = lane as f32 * 3.1 + time * 6.;
             let orbit = if lane < 2 {
-                vec3(phase.sin(), phase.cos(), 0.) * 5.
+                vec3(angle.sin(), 0., angle.cos()) * 5.
             } else {
                 Vec3::ZERO
             };
@@ -129,9 +134,8 @@ impl BeamRig {
             {
                 for (v, p) in mesh.vertices.iter_mut().zip(points) {
                     let along = ((p.z - low) / (high - low).max(0.001)).clamp(0., 1.);
-                    let p = vec3(p.x, p.y, along * length)
-                        + orbit * (std::f32::consts::PI * along).sin();
-                    v.position = source.translation + rotation * p;
+                    let p = vec3(p.x, p.y, along * length);
+                    v.position = source.translation + rotation * p + orbit;
                     v.normal = Vec4::ZERO;
                 }
                 crate::render_fx::skin_effect(mesh, time, 1.);
@@ -296,7 +300,7 @@ impl Art {
             if !c.alternate && c.age >= 2.3 {
                 body.bind();
                 self.beam
-                    .draw(&mut self.props[4], source, c.end, c.age as f32, camera);
+                    .draw(&mut self.props[4], source, c.end, c.age as f32, 1.5);
             }
         }
         if let Some((age, pose)) = s.ignition {
@@ -569,6 +573,6 @@ impl EnemyBeam {
         Ok(Self { rig: BeamRig::load(a, specs)?, outer: Prop::load(a, "fx_beam", specs)? })
     }
     pub(crate) fn draw(&mut self, from: Vec3, to: Vec3, time: f32, camera: Vec3) {
-        self.rig.draw(&mut self.outer, Transform { translation: from, rotation: Quat::IDENTITY }, to, time, camera);
+        self.rig.draw(&mut self.outer, Transform { translation: from, rotation: Quat::IDENTITY }, to, time, 1.);
     }
 }

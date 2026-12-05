@@ -242,7 +242,7 @@ impl Art {
         s: &State,
         camera: Vec3,
         fullbright: bool,
-        first_person: bool,
+        _first_person: bool,
         body: &crate::character::SkinMaterial,
     ) {
         let mut active = BTreeSet::new();
@@ -260,9 +260,7 @@ impl Art {
                 .or_insert_with(|| self.templates[0].fork())
                 .draw(
                     c.age as f32,
-                    // The hand is much closer to the eye in first person.
-                    // Keep the charge glow from obscuring the beam and aim.
-                    if first_person { 0.65 } else { 1. },
+                    1.,
                     |t, _| {
                         let mut pose = c.trail.sample(t, c.pose);
                         pose.translation += view_offset;
@@ -284,7 +282,7 @@ impl Art {
                     .or_insert_with(|| self.templates[10].fork())
                     .draw(
                         (c.age - 2.15) as f32,
-                        if first_person { 0.65 } else { 1. },
+                        1.,
                         |t, _| {
                             let mut pose = c.trail.sample(t + 2.15, c.pose);
                             pose.translation += view_offset;

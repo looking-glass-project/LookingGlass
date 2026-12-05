@@ -826,14 +826,20 @@ pub fn debug_row() -> String {
     DEBUG.with(|d| d.borrow().clone())
 }
 fn record_debug(world: &World, p: &Player) {
-    let down = world.body_trace(p.feet, p.feet - Vec3::Z * 64.);
-    let (gap, n) = if down.start_solid { (0., Vec3::ZERO) } else { (64. * down.fraction, down.normal) };
+    // The same probe the ground check uses (0.25 down, floor preferred), and why it did or did
+    // not ground: start-solid, hit fraction, normal and the walkable/kickoff calls.
+    let probe = crate::collision::prefer_floor(|| world.body_trace(p.feet, p.feet - Vec3::Z * GROUND_PROBE));
+    let wide = world.body_trace(p.feet, p.feet - Vec3::Z * 64.);
+    let gap = if wide.start_solid { 0. } else { 64. * wide.fraction };
     let row = format!(
-        "move {} gap {:.2} floor nz {:.2} ({:.2},{:.2}) walk {} gn {:.2} v {:.0},{:.0},{:.0}",
+        "move {} gap {:.2} probe ss {} fr {:.2} nz {:.2} walk {} kick {} gn {:.2} v {:.0},{:.0},{:.0}",
         if p.grounded { "GROUND" } else { "AIR" },
         gap,
-        n.z, n.x, n.y,
-        down.fraction < 1. && n.z >= ground_z(),
+        probe.start_solid as u8,
+        probe.fraction,
+        probe.normal.z,
+        probe.fraction < 1. && walkable(world, p.feet, probe.normal),
+        kickoff(p.velocity, probe.normal) as u8,
         p.ground_normal.z,
         p.velocity.x, p.velocity.y, p.velocity.z
     );

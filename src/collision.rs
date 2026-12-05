@@ -8,6 +8,8 @@ use macroquad::prelude::vec3;
 use macroquad::prelude::{Quat, Vec3};
 
 pub const SKIN: f32 = 0.03125;
+/// Native box-vs-brush clip epsilon (alice.exe FUN_00414650: double 0x005171e0 = 0.125).
+const CLIP_EPSILON: f32 = 0.125;
 pub const PLAYER_HALF: Vec3 = Vec3::new(15., 15., 28.);
 /// Shader surface flag SURF_SLICK (Q3 `surfaceFlags & 2`), carried in the BSP shader record.
 const SURF_SLICK: i32 = 0x2;
@@ -57,7 +59,7 @@ impl SweepBounds {
         for axis in 0..3 {
             if delta[axis] != 0. { inverse[axis] = 1. / delta[axis]; }
         }
-        let padding = half + Vec3::splat(SKIN);
+        let padding = half + Vec3::splat(CLIP_EPSILON);
         Self { bounds: Bounds { min: start.min(end) - padding, max: start.max(end) + padding }, start, inverse, padding }
     }
     fn overlaps(&self, bounds: Bounds) -> bool {
@@ -981,13 +983,13 @@ fn clip_hull(hull: &Hull, start: Vec3, end: Vec3, half: Vec3, result: &mut Trace
             continue;
         }
         if a > b {
-            let fraction = (a - SKIN) / (a - b);
+            let fraction = (a - CLIP_EPSILON) / (a - b);
             if fraction > enter {
                 enter = fraction;
                 normal = p.normal;
             }
         } else if b > a {
-            leave = leave.min((a + SKIN) / (a - b));
+            leave = leave.min((a + CLIP_EPSILON) / (a - b));
         }
         if enter > leave {
             return;

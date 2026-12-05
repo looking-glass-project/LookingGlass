@@ -1282,7 +1282,9 @@ impl Visuals {
             actions.end_staff();
         }
     }
-    pub fn audio_loops(&self) -> Vec<crate::audio::LoopCue> {
+    /// `wand_held`: the ice wand is the shown weapon (any scale), so its restored idle loop plays
+    /// whenever no fire loop has replaced it (one TIKI loopsound slot per entity).
+    pub fn audio_loops(&self, wand_held: bool) -> Vec<crate::audio::LoopCue> {
         let ice_loop = self
             .ice
             .pulses
@@ -1293,6 +1295,14 @@ impl Visuals {
                 origin: self.eye,
                 path: if p.2 { ice::WALL_FIRE } else { ice::FIRE },
                 clock: Some((self.ice.clock - p.0) as f32),
+            })
+            .or_else(|| {
+                wand_held.then_some(crate::audio::LoopCue {
+                    id: 0x2_0000_0000usize,
+                    origin: self.eye,
+                    path: ice::IDLE,
+                    clock: None,
+                })
             });
         self.projectiles
             .iter()

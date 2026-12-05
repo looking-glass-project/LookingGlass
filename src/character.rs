@@ -1356,7 +1356,8 @@ impl Character {
         self.visuals.hit_ice(hit)
     }
     pub fn audio_loops(&self) -> Vec<crate::audio::LoopCue> {
-        self.visuals.audio_loops()
+        let (weapon, scale) = self.actions.equipment();
+        self.visuals.audio_loops(weapon == 4 && scale > 0.)
     }
     pub fn take_world_audio(&mut self) -> Vec<(&'static str, Vec3)> {
         std::mem::take(&mut self.visuals.spatial_sounds)

@@ -1244,6 +1244,9 @@ impl Audio {
         for cue in cues.into_iter().take(32) {
             let volume = if cue.path == "sound/weapon/staff/beam_loop.wav" {
                 0.8
+            } else if cue.path == "sound/weapon/icewand/icewand_idle.wav" {
+                // The commented-out w_icewand.tik `idle` loopsound volume.
+                0.3
             } else if matches!(
                 cue.path,
                 "sound/weapon/blunderbuss/bb_loop.wav"

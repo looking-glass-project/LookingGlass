@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 pub(crate) const WALL_BASE: usize = 800_000_000;
 pub(super) const FIRE: &str = "sound/weapon/icewand/icewand_fire.wav";
 pub(super) const WALL_FIRE: &str = "sound/weapon/icewand/icewand_fire2.wav";
+/// Restored cut content (D, 2026-12-05). w_icewand.tik `idle` has this line commented out:
+/// `// 0 loopsound sound/weapon/icewand/icewand_idle.wav .3 384`; the wav is still cached and
+/// shipped. Native PC plays no idle sound; the port plays it at the commented-out volume .3.
+pub(super) const IDLE: &str = "sound/weapon/icewand/icewand_idle.wav";
 pub(super) const FREEZE: &str = "sound/character/shared/freeze_death.wav";
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Wall {

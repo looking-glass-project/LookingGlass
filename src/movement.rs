@@ -36,6 +36,7 @@ fn direction_ratio(wish: Vec2, view: Vec2, run: bool) -> f32 {
     }
 }
 pub(crate) const STEP_HEIGHT: f32 = 18.;
+const GROUND_PROBE: f32 = 0.25;
 pub const GRAVITY: f32 = 800.;
 // Local Player jump event: half gravity in the ordinary, unpowered state.
 // Horizontal acceleration and animation timing remain provisional.
@@ -454,7 +455,8 @@ impl Player {
             return;
         }
         let previous_ground = self.grounded;
-        let ground = world.body_trace(self.feet, self.feet - Vec3::Z * 2.);
+        // Native PM_GroundTrace probes 0.25 units down (fgamex86 double at 0x1015d2c8).
+        let ground = world.body_trace(self.feet, self.feet - Vec3::Z * GROUND_PROBE);
         self.grounded = !ground.start_solid
             && ground.fraction < 1.
             && walkable(world, self.feet, ground.normal)
@@ -659,7 +661,7 @@ impl Player {
         let distance = if was_ground && !jump {
             STEP_HEIGHT + 2.
         } else {
-            2.
+            GROUND_PROBE
         };
         let down = world.body_trace(self.feet, self.feet - Vec3::Z * distance);
         self.grounded = !down.start_solid

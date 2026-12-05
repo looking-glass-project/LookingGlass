@@ -172,10 +172,21 @@ pub(super) struct Art {
     templates: Vec<Attached>,
     emitters: BTreeMap<(usize, u32), Attached>,
     pub atmosphere: std::cell::RefCell<Atmosphere>,
+    /// `card_impact_decal` (decals.shader: clampmap scorch.tga, alpha blend).
+    scorch: Option<Texture2D>,
+    /// World impact marks: (impact id, origin, normal, spin, birth on the effect clock).
+    marks: Vec<(u32, Vec3, Vec3, f32, f32)>,
 }
+/// fx_eyestaff_spiral.tik / prj_eyestaff_comet.tik: `impactmarkradius 300`.
+const MARK_RADIUS: f32 = 300.;
+/// Not read natively: Quake 3 cgame's MARK_TOTAL_TIME / MARK_FADE_TIME (10 s, last 1 s fades).
+const MARK_LIFE: f32 = 10.;
+const MARK_FADE: f32 = 1.;
+const MAX_MARKS: usize = 32;
 impl Art {
     pub fn clear(&mut self) {
         self.emitters.clear();
+        self.marks.clear();
     }
     pub fn load(a: &mut Assets, specs: &BTreeMap<String, texture::MaterialSpec>) -> Result<Self> {
         let mut props = vec![];
@@ -188,6 +199,7 @@ impl Art {
             ("fx_blunderproj", "idle"),
             ("fx_blundersplode_wall", "idle"),
             ("fx_shockwave", "idle"),
+            ("fx_wave", "idle"),
         ] {
             props.push(
                 Prop::load_animation(a, name, clip, specs).with_context(|| name.to_string())?,
@@ -222,6 +234,12 @@ impl Art {
         // reducing only the billboard size and accumulated brightness.
         templates[0].resize(0.2);
         templates[0].attenuate(0.45);
+        // fx_eyestaff_charge `splash` anim: `entry originspawn` of 200 meta
+        // sprites when the beam ignites (posted 2.15 s after the attack starts).
+        templates.push(
+            Attached::load_clip_bursts(a, "fx_eyestaff_charge", Some("splash"), 0.05, specs)?
+                .context("Missing fx_eyestaff_charge splash burst")?,
+        );
         templates[4].orient_velocity("burst0");
         templates[4].orient_velocity("burst1");
         Ok(Self {
@@ -231,6 +249,10 @@ impl Art {
             templates,
             emitters: Default::default(),
             atmosphere: Default::default(),
+            scorch: texture::resolve(a, "card_impact_decal", specs)
+                .and_then(|path| texture::decode(a, &path).ok())
+                .map(|i| Texture2D::from_rgba8(i.width, i.height, &i.pixels)),
+            marks: Vec::new(),
         })
     }
     pub fn cannon(&mut self, pose: Transform, scale: f32, time: f32, fullbright: bool) {
@@ -275,6 +297,25 @@ impl Art {
                     camera,
                     &atmosphere,
                 );
+            if !c.alternate && c.age >= 2.15 {
+                let key = (10, c.id);
+                active.insert(key);
+                self.emitters
+                    .entry(key)
+                    .or_insert_with(|| self.templates[10].fork())
+                    .draw(
+                        (c.age - 2.15) as f32,
+                        if first_person { 0.65 } else { 1. },
+                        |t, _| {
+                            let mut pose = c.trail.sample(t + 2.15, c.pose);
+                            pose.translation += view_offset;
+                            pose
+                        },
+                        |_, _, on| on,
+                        camera,
+                        &atmosphere,
+                    );
+            }
             if !c.alternate && c.age >= 2.3 {
                 body.bind();
                 self.beam
@@ -318,6 +359,18 @@ impl Art {
             body.bind();
             if stop.is_none() {
                 self.props[index].draw_frame(p.pose(), 1., fullbright, p.age as f32, true);
+            }
+            // fx_eyestaff_spiral idle frame 0: hardlinked `originspawn` of fx_wave,
+            // scale 2 + 1.3/s, alpha 0.25 with a 0.5 s fade-in, 200 deg/s spin, life 4.
+            if p.kind == Kind::Spiral && age < 4. {
+                let pose = p.trail.sample(age.min(p.age as f32), p.pose());
+                let pose = Transform {
+                    rotation: pose.rotation * Quat::from_rotation_z((200. * age).to_radians()),
+                    ..pose
+                };
+                for mesh in self.props[8].meshes_at(pose, 2. + 1.3 * age, true, age, true) {
+                    crate::render_fx::skin_effect(mesh, age, 0.25 * (age / 0.5).min(1.));
+                }
             }
             if p.kind == Kind::Cannon {
                 let last = (p.age as f32 * 50.).floor() as u32;
@@ -476,6 +529,58 @@ impl Art {
             }
         }
         self.emitters.retain(|key, _| active.contains(key));
+        drop(atmosphere);
+        self.draw_marks(s);
+    }
+    /// Spiral and comet explosions on world surfaces leave `card_impact_decal`.
+    /// Shots that hit an actor or expire in the air leave none.
+    fn draw_marks(&mut self, s: &State) {
+        let Some(texture) = self.scorch.clone() else {
+            return;
+        };
+        let now = crate::render_fx::time();
+        for p in &s.impacts {
+            let world = p.kind != Kind::Cannon
+                && !p.actor
+                && p.source.as_ref().is_some_and(|q| q.age + 1e-6 < q.life_time());
+            if world && !self.marks.iter().any(|m| m.0 == p.id) {
+                if self.marks.len() >= MAX_MARKS {
+                    self.marks.remove(0);
+                }
+                let spin = (p.id.wrapping_mul(2654435761) >> 8) as f32 / (1u32 << 24) as f32
+                    * std::f32::consts::TAU;
+                self.marks
+                    .push((p.id, p.origin, p.normal, spin, now - p.age as f32));
+            }
+        }
+        self.marks
+            .retain(|m| (-1. ..MARK_LIFE).contains(&(now - m.4)));
+        for &(_, origin, normal, spin, birth) in &self.marks {
+            let age = now - birth;
+            let alpha = ((MARK_LIFE - age) / MARK_FADE).clamp(0., 1.);
+            let x = normal.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
+            let y = normal.cross(x);
+            let (sin, cos) = spin.sin_cos();
+            let (x, y) = (
+                (x * cos + y * sin) * MARK_RADIUS,
+                (y * cos - x * sin) * MARK_RADIUS,
+            );
+            let center = origin + normal * 0.5;
+            let color = Color::new(1., 1., 1., alpha);
+            let mesh = Mesh {
+                vertices: [
+                    (center - x - y, vec2(0., 0.)),
+                    (center + x - y, vec2(1., 0.)),
+                    (center + x + y, vec2(1., 1.)),
+                    (center - x + y, vec2(0., 1.)),
+                ]
+                .map(|(p, uv)| Vertex::new(p.x, p.y, p.z, uv.x, uv.y, color))
+                .to_vec(),
+                indices: vec![0, 1, 2, 0, 2, 3],
+                texture: Some(texture.clone()),
+            };
+            crate::render_fx::effect(&mesh, crate::materials::Blend::Alpha);
+        }
     }
 }
 

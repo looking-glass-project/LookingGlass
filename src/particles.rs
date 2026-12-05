@@ -2053,6 +2053,16 @@ mod tests {
     }
 
     #[test]
+    fn eyestaff_charge_splash_is_one_entry_burst_and_ignores_commented_splash2() {
+        // fx_eyestaff_charge.tik animations block, as shipped.
+        let text = "animations\n{\n\tcharge\ttimer.tan\n\t{\n\t\tclient\n\t\t{\n\t\t\t0 loopsound x.wav .6 384\n\t\t}\n\t}\n\tsplash\ttimer.tan\n\t{\n\t\tclient\n\t\t{\n\t\t\t0 emitteron spiral\n\t\t\tentry originspawn\n\t\t\t(\n\t\t\t\tmodel meta.spr\n\t\t\t\tno_deadtime\n\t\t\t\tcount 200 const 40 300\n\t\t\t\trandvel random 500 crandom 50 crandom 50\n\t\t\t\tlife 1\n\t\t\t\tfade\n\t\t\t)\n\t\t}\n\t}\n//\tsplash2 \ttimer.tan\n//\t{\n//\t\tclient\n//\t\t{\n//\t\t\tenter originspawn\n//\t\t\t(\n//\t\t\t\tmodel meta.spr\n//\t\t\t\tcount 200 const 50 250\n//\t\t\t)\n//\t\t}\n//\t}\n}\n";
+        let specs = burst_specs(text, Some("splash"), 0.05);
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].burst, Some((0., 200)));
+        assert!(burst_specs(text, Some("charge"), 0.05).is_empty());
+    }
+
+    #[test]
     fn metagas_tag_emitter_parses_for_phantasm_drain() {
         let text = "TIKI\ninit\n{\n client\n {\n tagemitter tag_gas metagas\n (\n model meta.spr\n spawnrate 75\n velocity 220\n scalemin 4.2\n scalemax 5.0\n scalerate -4\n fade\n life 0.5\n )\n }\n}\n";
         let specs = parse(text);

@@ -59,6 +59,22 @@ pub struct Resident {
     accumulator: f64,
 }
 impl Resident {
+    pub(super) fn corpse_visible(&self, data: &Data) -> bool {
+        if self.health() > 0. { return false; }
+        let scale = match &self.body {
+            Body::Wildlife(b) => b.visual_scale(data),
+            Body::Insect(b) => b.visual_scale(data),
+            Body::Snark(b) => b.visual_scale(data),
+            Body::Plant(b) => b.visual_scale(data),
+            Body::Magma(b) => b.visual_scale(data),
+            Body::Card(g) => g.fade(data),
+            Body::Diamond(g) => g.body_scale(data.clips[g.clip()].duration()),
+            Body::Boojum(b) => b.body_scale(boo_timing(data)),
+            Body::Ladybug(b) => b.visual_scale(),
+        };
+        scale > 0.00001
+    }
+
     pub fn new(spawn: &Spawn, map: &Bsp, name: &str) -> Result<Option<Self>> {
         let body = match spawn.model.as_str() {
             "cardguard_diamond" => {
@@ -594,27 +610,14 @@ impl Resident {
                 } else {
                     g.time
                 };
-                let scale = g.scale
-                    * if g.frozen {
-                        (2.5 - g.time).clamp(0., 1.)
-                    } else if g.health <= 0. {
-                        (clip.duration() - g.time).clamp(0., 1.)
-                    } else {
-                        1.
-                    };
+                let scale = g.body_scale(clip.duration());
                 (g.clip(), time, g.state.loops(), scale, true, g.frozen)
             }
 
             Body::Boojum(b) => {
                 let timing = boo_timing(&model.data);
                 let (clip, time, looping) = b.clip(timing);
-                let scale = if b.frozen {
-                    (2.5 - b.time).clamp(0., 1.)
-                } else if b.health <= 0. {
-                    1. - ((b.time - timing.death) / 1.4).clamp(0., 1.)
-                } else {
-                    1.
-                };
+                let scale = b.body_scale(timing);
                 (clip, time, looping, scale, true, b.frozen)
             }
             Body::Ladybug(b) => {

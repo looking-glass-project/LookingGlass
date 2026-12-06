@@ -428,6 +428,19 @@ pub struct Guard {
     placed: bool,
 }
 impl Guard {
+    pub fn body_scale(&self, death_duration: f32) -> f32 {
+        let fade = if self.frozen {
+            (2.5 - self.time).clamp(0., 1.)
+        } else if self.cut {
+            1. - self.dismember.fade()
+        } else if self.health <= 0. {
+            (death_duration - self.time).clamp(0., 1.)
+        } else {
+            1.
+        };
+        self.scale * fade
+    }
+
     pub fn validate_save(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             (0. ..=crate::electric::LIFE).contains(&self.electric),

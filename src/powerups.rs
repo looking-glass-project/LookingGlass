@@ -364,7 +364,7 @@ impl Art {
             );
         }
         if let Some(loot) = stats.loot.get(visit) {
-            essences.extend(loot.drops.iter().map(|d| (d.grade, d.origin)));
+            essences.extend(loot.available().map(|d| (d.grade, d.origin)));
         }
         // Placed and dropped translucent items share both the material passes
         // and ordering, including when they overlap in the same view.

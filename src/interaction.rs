@@ -264,6 +264,7 @@ impl Interactions {
         if let Some(d) = &self.duchess {
             out.push(crate::loot::Source {
                 id: crate::duchess::ID,
+                corpse_visible: d.state.stage == crate::duchess::Stage::Dying,
                 feet: d.state.feet,
                 grade: crate::loot::Grade::Super,
                 dead: d.state.health <= 0.,

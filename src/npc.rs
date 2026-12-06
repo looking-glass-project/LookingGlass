@@ -1033,6 +1033,9 @@ pub fn placed_guards(map: &Bsp, name: &str) -> Vec<Guard> {
 /// Headless rig access for scene-owned Heart/Spade encounter pools.
 pub struct CardRig(Data);
 impl CardRig {
+    pub fn visible(&self, guard: &crate::cards::Guard) -> bool {
+        guard.fade(&self.0) > 0.00001
+    }
     pub fn load(assets: &mut Assets, kind: crate::cards::Kind) -> Result<Self> { Ok(Self(Data::load(assets, kind.model(), &kind.clips().iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())?)) }
     pub fn step(&self, guard: &mut crate::cards::Guard, world: &World, eye: Vec3, out: &mut combat::Feedback) { guard.step(world, eye, &self.0, out); }
 }
@@ -1237,15 +1240,7 @@ impl Model {
             .as_ref()
             .filter(|_| g.dismember.severed)
             .map(|(pattern, cap, _)| (pattern.as_str(), cap.as_str(), false));
-        let scale = if g.frozen {
-            g.scale * (2.5 - g.time).clamp(0., 1.)
-        } else if g.cut {
-            g.scale * (1. - g.dismember.fade())
-        } else if g.health <= 0. {
-            g.scale * (clip.duration() - g.time).clamp(0., 1.)
-        } else {
-            g.scale
-        };
+        let scale = g.body_scale(clip.duration());
         material.bind();
         self.draw_pose(
             &local,
@@ -2867,6 +2862,7 @@ impl Npcs {
             .filter_map(|(id, a)| {
                 if let Some(p) = &a.resident {
                     return p.active.then(|| crate::loot::Source {
+                        corpse_visible: p.corpse_visible(&self.models[a.model].data),
                         id,
                         feet: p.position(),
                         dead: p.health() <= 0.,
@@ -2875,6 +2871,7 @@ impl Npcs {
                 }
                 if let Some(p) = &a.clock {
                     return p.active.then_some(crate::loot::Source {
+                        corpse_visible: p.health <= 0. && p.visual(&self.models[a.model].data).is_some(),
                         id,
                         feet: p.feet,
                         dead: p.health <= 0.,
@@ -2883,6 +2880,7 @@ impl Npcs {
                 }
                 if let Some(p) = &a.imp {
                     return p.active.then_some(crate::loot::Source {
+                        corpse_visible: p.health <= 0. && p.visual_scale(&self.models[a.model].data) > 0.00001,
                         id,
                         feet: p.feet,
                         dead: p.health <= 0.,
@@ -2891,6 +2889,7 @@ impl Npcs {
                 }
                 if let Some(p) = &a.chess {
                     return p.active.then_some(crate::loot::Source {
+                        corpse_visible: p.health <= 0. && p.visual_scale(&self.models[a.model].data) > 0.00001,
                         id,
                         feet: p.feet,
                         dead: p.health <= 0.,
@@ -2899,6 +2898,7 @@ impl Npcs {
                 }
                 if let Some(ant) = &a.ant {
                     return ant.enabled.then_some(crate::loot::Source {
+                        corpse_visible: ant.health <= 0. && ant.visual_scale(&self.models[a.model].data) > 0.00001,
                         id,
                         feet: ant.feet,
                         dead: ant.health <= 0.,
@@ -2906,6 +2906,7 @@ impl Npcs {
                     });
                 }
                 a.guard.as_ref().map(|g| crate::loot::Source {
+                    corpse_visible: g.health <= 0. && g.body_scale(self.models[a.model].data.clips[g.clip()].duration()) > 0.,
                     id,
                     feet: g.feet,
                     dead: g.health <= 0.,

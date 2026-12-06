@@ -1067,6 +1067,7 @@ impl LevelController for Encounter {
             .iter()
             .enumerate()
             .map(|(i, w)| crate::loot::Source {
+                corpse_visible: w.actor.health <= 0. && w.actor.visual_scale(&self.data) > 0.,
                 id: self.saved.kind.base() + 100 + i,
                 feet: w.actor.feet,
                 grade: crate::loot::Grade::Medium,

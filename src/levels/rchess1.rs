@@ -436,6 +436,7 @@ impl LevelController for Encounter {
             .pieces
             .iter()
             .map(|(i, p)| crate::loot::Source {
+                corpse_visible: p.health <= 0. && p.visual_scale(&self.data) > 0.,
                 id: BASE + 100 + i,
                 feet: p.feet,
                 grade: p.kind.grade(),

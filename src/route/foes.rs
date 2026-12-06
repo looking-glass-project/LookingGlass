@@ -142,6 +142,7 @@ impl Route {
             .iter()
             .enumerate()
             .map(|(id, g)| Source {
+                corpse_visible: g.health <= 0. && self.guard_timing.is_some_and(|t| g.body_scale(t.death) > 0.),
                 id,
                 feet: g.feet,
                 grade: Grade::Small,

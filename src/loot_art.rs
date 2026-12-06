@@ -224,6 +224,7 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
                 .into_iter()
                 .enumerate()
                 .map(|(i, grade)| Drop {
+                    pending: false,
                     id: i,
                     origin: vec3(-75. + i as f32 * 50., 0., 0.),
                     grade,

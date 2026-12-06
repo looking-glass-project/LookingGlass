@@ -753,6 +753,7 @@ mod tests {
                 a.hit(hit(10., DamageKind::Other));
                 assert_eq!(a.time, 0.5);
                 let before = [crate::loot::Source {
+                    corpse_visible: false,
                     id: 1,
                     feet: a.feet,
                     grade: a.grade(),

@@ -888,9 +888,17 @@ pub async fn check(assets: &mut Assets, write: bool) -> Result<()> {
                             &scene.world,
                         );
                         ensure!(
-                            game_stats.loot[key].drops.len() == 1,
-                            "Missing fixture death reward"
+                            game_stats.loot[key].drops.len() == 1
+                                && game_stats.loot[key].available().next().is_none(),
+                            "The fixture must reserve its reward until the death animation ends"
                         );
+                        // These fixtures cover a live, collected or expired pickup.
+                        // Stage the defeated actor past its fade before aging the item.
+                        i.school2.as_mut().unwrap().boojums[1].time = 10.;
+                        let retired = i.loot_sources();
+                        game_stats.loot.get_mut(key).unwrap().defeated(&after, &retired, &scene.world);
+                        ensure!(game_stats.loot[key].available().count() == 1,
+                            "Finished death animation did not release its reward");
                         if case == "item-drop-collected" {
                             let drop = game_stats.loot[key].drops[0].origin;
                             crate::loot::tick(

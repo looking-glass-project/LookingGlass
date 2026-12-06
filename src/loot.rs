@@ -54,9 +54,13 @@ pub struct Source {
     pub feet: Vec3,
     pub grade: Grade,
     pub dead: bool,
+    pub corpse_visible: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Drop {
+    // Older saves contain only rewards which were already on the ground.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
     pub id: usize,
     pub origin: Vec3,
     pub grade: Grade,
@@ -68,6 +72,9 @@ pub struct Loot {
     pub drops: Vec<Drop>,
 }
 impl Loot {
+    pub fn available(&self) -> impl Iterator<Item = &Drop> {
+        self.drops.iter().filter(|d| !d.pending)
+    }
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.awarded.len() <= 4096 && self.drops.len() <= 4096,
@@ -92,6 +99,9 @@ impl Loot {
             return;
         }
         self.drops.retain_mut(|d| {
+            if d.pending {
+                return true;
+            }
             d.remaining -= dt;
             while d.remaining <= 0. {
                 let Some(next) = d.grade.smaller() else {
@@ -104,6 +114,11 @@ impl Loot {
         });
     }
     pub fn defeated(&mut self, before: &[Source], after: &[Source], world: &World) {
+        // Reserve the award on the live-to-dead transition. Its lifetime
+        // starts only when the corresponding body finishes fading or leaves.
+        for d in self.drops.iter_mut().filter(|d| d.pending) {
+            d.pending = after.iter().any(|s| s.id == d.id && s.dead && s.corpse_visible);
+        }
         for s in after.iter().filter(|s| s.dead) {
             // Old corpses, scripted hiding and despawning do not create fresh rewards.
             if !before.iter().any(|b| b.id == s.id && !b.dead) || !self.awarded.insert(s.id) {
@@ -117,6 +132,7 @@ impl Loot {
                 start.lerp(start - Vec3::Z * 4096., floor.fraction)
             };
             self.drops.push(Drop {
+                pending: s.corpse_visible,
                 id: s.id,
                 origin,
                 grade: s.grade,
@@ -125,8 +141,7 @@ impl Loot {
         }
     }
     pub fn pickups(&self, visit: &str) -> Vec<Pickup> {
-        self.drops
-            .iter()
+        self.available()
             .map(|d| Pickup {
                 id: format!("drop:{visit}:{}", d.id),
                 model: d.grade.model().into(),
@@ -196,6 +211,7 @@ pub fn check_school_contacts(assets: &mut crate::assets::Assets) -> Result<()> {
                     Loot {
                         awarded: BTreeSet::from([9]),
                         drops: vec![Drop {
+                            pending: false,
                             id: 9,
                             origin,
                             grade: Grade::Small,
@@ -240,6 +256,27 @@ pub fn check_school_contacts(assets: &mut crate::assets::Assets) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn fading_body_reserves_one_reward_without_drawing_collecting_or_decaying_it() {
+        let world = World::fixture(&[]);
+        let live = Source { id: 7, feet: Vec3::ZERO, grade: Grade::Large,
+            dead: false, corpse_visible: false };
+        let fading = Source { dead: true, corpse_visible: true, ..live };
+        let gone = Source { corpse_visible: false, ..fading };
+        let mut stats = Stats::default();
+        stats.damage(60.);
+        stats.spend_will(60.);
+        assert!(tick(&mut stats, "map", 0.1, &[live], &[fading], Vec3::ZERO, &world).is_empty());
+        let mut stats: Stats = serde_json::from_value(serde_json::to_value(stats).unwrap()).unwrap();
+        assert!(tick(&mut stats, "map", 12., &[fading], &[fading], Vec3::ZERO, &world).is_empty());
+        assert!(stats.loot["map"].pickups("map").is_empty());
+        assert!(stats.loot["map"].available().next().is_none());
+        let reward = tick(&mut stats, "map", 0.1, &[fading], &[gone], Vec3::ZERO, &world);
+        assert_eq!(reward.len(), 1);
+        assert_eq!((stats.sanity(), stats.will()), (90., 90.));
+        assert!(tick(&mut stats, "map", 0.1, &[live], &[gone], Vec3::ZERO, &world).is_empty());
+    }
+
+    #[test]
     fn dropped_essence_is_reachable_from_a_step_after_reload() {
         let world = World::fixture(&[
             (vec3(-1000., -1000., -100.), vec3(1000., 1000., 0.)),
@@ -247,6 +284,7 @@ mod tests {
         ]);
         let before = [Source {
             id: 9,
+            corpse_visible: false,
             feet: vec3(8., 0., 0.1),
             grade: Grade::Large,
             dead: false,
@@ -295,6 +333,7 @@ mod tests {
                 Loot {
                     awarded: BTreeSet::from([4]),
                     drops: vec![Drop {
+                        pending: false,
                         id: 4,
                         origin: Vec3::ZERO,
                         grade: Grade::Small,
@@ -318,6 +357,7 @@ mod tests {
         ]);
         let before = [Source {
             id: 3,
+            corpse_visible: false,
             feet: vec3(20., 0., 1.),
             grade: Grade::Large,
             dead: false,
@@ -377,6 +417,7 @@ mod tests {
         let mut a = Loot {
             awarded: BTreeSet::from([7]),
             drops: vec![Drop {
+                pending: false,
                 id: 7,
                 origin: Vec3::ZERO,
                 grade: Grade::Large,

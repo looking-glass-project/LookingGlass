@@ -565,6 +565,7 @@ impl Realm {
             .iter()
             .filter(|a| !a.white)
             .map(|a| crate::loot::Source {
+                corpse_visible: a.piece.health <= 0. && a.piece.visual_scale(&self.data) > 0.,
                 id: a.id(),
                 feet: a.piece.feet,
                 grade: a.piece.kind.grade(),

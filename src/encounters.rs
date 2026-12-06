@@ -301,6 +301,11 @@ impl Encounters {
                 };
                 Source {
                     id: BASE + i,
+                    corpse_visible: health <= 0. && match &a.enemy {
+                        Enemy::Guard(g) => g.body_scale(if g.ranged { self.diamond } else { self.club }.death) > 0.,
+                        Enemy::Boojum(b) => b.body_scale(self.boojum) > 0.,
+                        Enemy::Ladybug(b) => b.visual_scale() > 0.,
+                    },
                     feet,
                     grade,
                     dead: health <= 0.,
@@ -547,13 +552,7 @@ impl Art {
                 }
                 Enemy::Boojum(b) => {
                     let (clip, time, looping) = b.clip(s.boojum);
-                    let scale = if b.frozen {
-                        (2.5 - b.time).clamp(0., 1.)
-                    } else if b.health <= 0. {
-                        1. - ((b.time - s.boojum.death) / 1.4).clamp(0., 1.)
-                    } else {
-                        1.
-                    };
+                    let scale = b.body_scale(s.boojum);
                     self.boojum.draw(
                         clip,
                         time,

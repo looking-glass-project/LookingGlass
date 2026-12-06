@@ -703,7 +703,7 @@ impl PickupFeedback {
             .loot
             .get(visit)
             .into_iter()
-            .flat_map(|loot| &loot.drops)
+            .flat_map(|loot| loot.available())
             .map(|drop| (PickupKind::Essence, drop.origin));
         let full = placed.chain(drops).find_map(|(kind, origin)| {
             let message = match kind {

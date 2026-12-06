@@ -637,7 +637,26 @@ impl LevelController for Keep {
         // A later group contains new enemies even when it reuses the same
         // map spawn points. Generation zero preserves existing saves' IDs.
         let reward_base=BASE+usize::from(self.saved.spawn_generation)*LOOT_WAVE_STRIDE;
-        self.saved.spawned.iter().map(|a|crate::loot::Source{id:reward_base+a.entity,feet:a.guard.feet(),grade:if matches!(&a.guard,guards::Body::Card(g) if g.kind==crate::cards::Kind::Heart){crate::loot::Grade::Large}else{crate::loot::Grade::Medium},dead:a.guard.health()==0.}).collect()
+        self.saved.spawned.iter().map(|a| {
+            let dead = a.guard.health() == 0.;
+            let corpse_visible = dead && match &a.guard {
+                guards::Body::Basic(g) => {
+                    let timing = if g.ranged { self.data.diamond } else { self.data.guard };
+                    g.body_scale(timing.death) > 0.
+                }
+                guards::Body::Card(g) => {
+                    self.data.cards[usize::from(g.kind == crate::cards::Kind::Spade)].visible(g)
+                }
+            };
+            crate::loot::Source {
+                id: reward_base + a.entity, feet: a.guard.feet(), dead, corpse_visible,
+                grade: if matches!(&a.guard, guards::Body::Card(g) if g.kind == crate::cards::Kind::Heart) {
+                    crate::loot::Grade::Large
+                } else {
+                    crate::loot::Grade::Medium
+                },
+            }
+        }).collect()
     }
     fn scripted(&self) -> bool {
         self.saved.scene.is_some()

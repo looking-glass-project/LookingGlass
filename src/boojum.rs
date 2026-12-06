@@ -77,6 +77,16 @@ pub struct Boojum {
     fall: f32,
 }
 impl Boojum {
+    pub fn body_scale(&self, timing: Timing) -> f32 {
+        if self.frozen {
+            (2.5 - self.time).clamp(0., 1.)
+        } else if self.health <= 0. {
+            1. - ((self.time - timing.death) / 1.4).clamp(0., 1.)
+        } else {
+            1.
+        }
+    }
+
     pub fn validate_save(&self) -> Result<()> {
         anyhow::ensure!(
             (0.0..=1000.).contains(&self.health)

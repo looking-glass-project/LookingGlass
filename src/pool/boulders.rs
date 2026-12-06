@@ -278,6 +278,7 @@ impl Pool {
             .enumerate()
             .filter(|(_, a)| a.enabled)
             .map(|(i, a)| Source {
+                corpse_visible: a.health <= 0. && a.visual_scale(&self.cinema) > 0.,
                 id: ants::IDS[i],
                 feet: a.feet,
                 grade: Grade::Medium,

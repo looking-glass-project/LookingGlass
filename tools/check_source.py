@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ROOT_FILES = {
     ".gitignore", ".gitattributes", "Cargo.toml", "Cargo.lock", "README.md",
     "LEGAL.md", "LICENSE-MIT", "Setup.cmd", "CONTRIBUTING.md", "SECURITY.md",
-    "THIRD_PARTY_NOTICES.txt", "build.rs",
+    "THIRD_PARTY_NOTICES.txt", "build.rs", "launch.sh",
 }
 SUFFIXES = {"src": {".rs", ".json"}, "docs": {".md"}, "tools": {".py", ".ps1", ".java", ".cmd", ".md"}}
 # Authored public website files only; media retains its exact hash boundary.

@@ -1,0 +1,28 @@
+name: Linux checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install audio, TLS and packaging dependencies
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libssl-dev pkg-config squashfs-tools
+      - name: Rust unit tests (no game data)
+        run: cargo test --locked
+      - name: Build and check the AppImage with synthetic game data
+        run: |
+          python3 tools/package_appimage.py
+          python3 tools/test_appimage.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LookingGlass-Linux-x86_64
+          path: dist/LookingGlass-x86_64.AppImage*
+          if-no-files-found: error

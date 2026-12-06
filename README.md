@@ -12,6 +12,7 @@ original game executable, gameplay DLL and Alice: Madness Returns.
 
 [Visit the Looking Glass website](https://looking-glass-project.github.io/LookingGlass/) ·
 **[Download for Windows — play the full campaign](https://github.com/looking-glass-project/LookingGlass/releases/download/v0.33.0-preview.4/LookingGlass-Windows-x64-v0.33.0-preview.4.zip)** ·
+[Linux AppImage and source instructions](docs/INSTALL.md#linux-x86-64) ·
 [Watch the 78-second story showcase](#gameplay-showcase) ·
 [Report a bug](https://github.com/looking-glass-project/LookingGlass/issues/new/choose)
 

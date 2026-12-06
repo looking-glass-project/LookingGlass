@@ -1,6 +1,6 @@
 # Combat and movement checks for issue #10
 
-These changes are on the development branch after preview.4. Use matching
+These changes are on main after preview.4. Use matching
 builds on both computers. The engine uses existing local files. This update
 adds no game data to the installer.
 
@@ -37,6 +37,9 @@ directory for each write/read pair. These tests create local fixtures under
 - `--wchess2-route-check` and `--hedge1-route-check` run the solo route drivers.
   The Maze driver returns to collect rewards after the bodies finish fading.
   It keeps normal difficulty, collision, health costs and escort checks.
+- `--wchess2-coop-route-check` covers both leaders with and without scene
+  skips. `--hedge1-coop-route-check` checks the paired escort, pressure plate
+  and arrival in the next map with both players alive.
 - `--keep-coop-check` exercises personal rewards across successive waves.
   Set `LOOKING_GLASS_SAVE_CASE=item-drop-` for `--save-check-write` followed
   by `--save-check-read` to check live, collected and expired items.

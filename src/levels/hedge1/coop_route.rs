@@ -14,11 +14,6 @@ pub(super) fn check(a:&mut Assets)->super::super::BoxFuture<'_> {
                     // Clear the narrow leg before the second Alice escorts the
                     // child through it; two side-by-side pilots can jam turns.
                     commands.push(Command::Positions([Some(at),None]));
-                    if at==[5296.,4120.,1792.] {
-                        // Step back down from a collected essence's raised
-                        // footing before rejoining the map's walking graph.
-                        commands.push(Command::Positions([None,Some(at)]));
-                    }
                 }
                 commands.push(trail(at,s["lead"]==true,false,s.get("steer").is_some()));
                 if s["lead"]==true && s.get("steer").is_some() {

@@ -211,7 +211,11 @@ impl Castle {
             });
             let actor_touch = o.flags & 16 == 0
                 && self.saved.cast.iter().any(|a| {
-                    a.piece.active && a.piece.health > 0. && {
+                    // The Queen's guards are posted inside the entrance field.
+                    // A scripted wait isn't an approach. A walk or leap can
+                    // still carry an actor through a door while AI is paused.
+                    a.piece.active && a.piece.health > 0.
+                        && (!a.piece.script_wait || a.walk.is_some() || a.flight.is_some()) && {
                         let at = a.piece.feet + Vec3::Z * 32.;
                         at.cmpge(lo).all() && at.cmple(hi).all()
                     }

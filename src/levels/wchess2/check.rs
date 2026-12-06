@@ -141,6 +141,19 @@ fn tests(a: &mut Assets, map: &Bsp) -> Result<()> {
     for hz in [30, 60, 120] {
         for skip in [false, true] {
             let (mut i, mut w, mut p, mut story) = setup(a, map)?;
+            let front: Vec<_> = owner(&mut i)?.objects.iter()
+                .filter(|o| o.name == "castle_frontdoor")
+                .filter_map(|o| o.door)
+                .collect();
+            ensure!(front.len() == 2, "Expected both castle entrance leaves");
+            for _ in 0..hz {
+                tick(&mut i, map, &mut w, &mut p, &mut story, 1. / hz as f32)?;
+            }
+            let castle = owner(&mut i)?;
+            ensure!(front.iter().all(|&k| {
+                let d = &castle.saved.doors[k];
+                !d.opening && d.amount == 0. && d.started.is_none()
+            }), "Stationary guards opened the castle before the Queen scene");
             let mut checked = false;
             let mut seen = BTreeSet::new();
             ensure!(
@@ -190,6 +203,11 @@ fn tests(a: &mut Assets, map: &Bsp) -> Result<()> {
                         i.skip_cinematic(map, &mut w, &mut p, &mut story)?;
                     }
                     tick(&mut i, map, &mut w, &mut p, &mut story, 1. / hz as f32)?;
+                    if phase == scene::Kind::Queen && step == 2 {
+                        let castle = owner(&mut i)?;
+                        ensure!(front.iter().all(|&k| castle.saved.doors[k].amount > 0.),
+                            "Queen scene did not open both castle entrance leaves");
+                    }
                     if let Some(v) = story.progress(TALK) {
                         seen.insert(v.0);
                     }

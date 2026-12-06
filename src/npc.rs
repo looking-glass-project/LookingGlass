@@ -2271,6 +2271,7 @@ impl Npcs {
         preview: bool,
         combat_preview: bool,
     ) -> Result<Self> {
+        let _stage = crate::frame_profile::load_stage("actors");
         let spawns = if combat_preview && name == "skool1" && entry.is_none() {
             vec![Spawn {
                 resident_spawn: None,

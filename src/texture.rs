@@ -49,7 +49,13 @@ pub struct MaterialSpec {
     pub stages: Vec<crate::materials::Stage>,
 }
 
-pub fn read_materials(assets: &mut Assets) -> Result<BTreeMap<String, MaterialSpec>> {
+pub type Materials = std::sync::Arc<BTreeMap<String, MaterialSpec>>;
+
+pub fn read_materials(assets: &mut Assets) -> Result<Materials> {
+    let _stage = crate::frame_profile::load_stage("material_definitions");
+    if let Some(materials) = &assets.materials {
+        return Ok(materials.clone());
+    }
     let files = assets
         .names()
         .filter(|n| n.ends_with(".shader"))
@@ -63,7 +69,9 @@ pub fn read_materials(assets: &mut Assets) -> Result<BTreeMap<String, MaterialSp
             crate::materials::parse(&text).with_context(|| format!("Material file {name}"))?,
         );
     }
-    Ok(result)
+    let materials = Materials::new(result);
+    assets.materials = Some(materials.clone());
+    Ok(materials)
 }
 
 pub fn resolve(
@@ -100,6 +108,7 @@ pub fn resolve(
 
 pub fn decode(assets: &mut Assets, name: &str) -> Result<RgbaImage> {
     let bytes = assets.read(name)?;
+    let _stage = crate::frame_profile::load_stage("texture_decode");
     if name.ends_with(".ftx") {
         return decode_ftx(&bytes).with_context(|| name.to_owned());
     }
@@ -128,6 +137,34 @@ pub fn decode(assets: &mut Assets, name: &str) -> Result<RgbaImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn material_cache_is_scoped_to_a_mount_and_honors_overrides() -> Result<()> {
+        use std::{fs, io::Write, sync::Arc};
+        let dir = std::env::temp_dir().join(format!("lg-materials-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let pack = |filename: &str, flag: &str| -> Result<()> {
+            let mut zip = zip::ZipWriter::new(fs::File::create(dir.join(filename))?);
+            zip.start_file("scripts/test.shader", zip::write::FileOptions::default())?;
+            writeln!(zip, "test/surface\n{{\nsurfaceparm {flag}\n}}")?;
+            zip.finish()?;
+            Ok(())
+        };
+        pack("pak0.pk3", "sky")?;
+        let mut base = Assets::open(&dir)?;
+        let old = read_materials(&mut base)?;
+        assert!(old["test/surface"].sky);
+        pack("pak1.pk3", "nodraw")?;
+        let mut modified = Assets::open(&dir)?;
+        let new = read_materials(&mut modified)?;
+        assert!(new["test/surface"].hidden && !new["test/surface"].sky);
+        assert!(Arc::ptr_eq(&old, &read_materials(&mut base)?));
+        drop((base, modified));
+        fs::remove_file(dir.join("pak0.pk3"))?;
+        fs::remove_file(dir.join("pak1.pk3"))?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn ftx_preserves_rgba_and_rejects_bad_sizes() {
         let mut b = Vec::new();

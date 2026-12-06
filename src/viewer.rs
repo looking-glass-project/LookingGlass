@@ -881,7 +881,10 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
     }
     retry.remember(game_snapshot!());
     if crate::ui_probe::enabled() { crate::ui_probe::solo("solo-initial", &game_snapshot!()); }
+    crate::frame_profile::finish_load();
     loop {
+        // Only completed active frames include the wait for presentation.
+        let interval_start = crate::frame_profile::interval_start();
         crate::ui_probe::screen(if paused { "solo-paused" } else { "solo-play" }, &[], "");
         let mut frame_profile = crate::frame_profile::span("frame_cpu");
         input.update(&preferences, window_focused());
@@ -3390,6 +3393,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
             input.suppress();
         }
         next_frame().await;
+        if active {
+            crate::frame_profile::record_interval(interval_start);
+        }
     }
     if saves_enabled && played && stats.alive() && options.frames.is_none() && !post_game {
         if let Err(e) =

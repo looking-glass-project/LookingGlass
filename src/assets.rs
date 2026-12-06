@@ -4,16 +4,37 @@ use std::{
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use zip::ZipArchive;
 
 const MAX_ENTRY: u64 = 128 * 1024 * 1024;
 
+// Keep only metadata already read while mounting. Shadowed names still
+// matter when calculating the identity without the active translation.
+type PackIndex = Vec<(Arc<str>, usize, u64, u32)>;
+
+fn digest<'a>(entries: impl Iterator<Item = (&'a str, u64, u32)>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for (name, size, crc) in entries {
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        hash.update(size.to_le_bytes());
+        hash.update(crc.to_le_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
 /// Read-only PK3 mount. Later alphabetically sorted packs override earlier packs.
 pub struct Assets {
+    // Immutable for this mount. Reopening with a different pack order or
+    // language creates a fresh cache, independent of any live scene.
+    pub(crate) materials: Option<crate::texture::Materials>,
     packs: Vec<ZipArchive<File>>,
     paths: Vec<PathBuf>,
-    entries: BTreeMap<String, (usize, usize)>,
+    indices: Vec<PackIndex>,
+    entries: BTreeMap<Arc<str>, (usize, usize)>,
     pub base: PathBuf,
 }
 
@@ -21,16 +42,10 @@ impl Assets {
     /// Stable identity of the mounted, override-resolved corpus, independent of its folder.
     /// Central-directory CRC/size metadata avoids decoding every asset at startup.
     pub fn fingerprint(&mut self) -> Result<String> {
-        use sha2::{Digest, Sha256};
-        let mut hash = Sha256::new();
-        for (name, &(pack, index)) in &self.entries {
-            let entry = self.packs[pack].by_index(index)?;
-            hash.update((name.len() as u64).to_le_bytes());
-            hash.update(name.as_bytes());
-            hash.update(entry.size().to_le_bytes());
-            hash.update(entry.crc32().to_le_bytes());
-        }
-        Ok(format!("{:x}", hash.finalize()))
+        Ok(digest(self.entries.iter().map(|(name, &(pack, index))| {
+            let (_, _, size, crc) = self.indices[pack][index];
+            (name.as_ref(), size, crc)
+        })))
     }
     pub fn open(base: &Path) -> Result<Self> {
         let paths = fs::read_dir(base)
@@ -47,25 +62,33 @@ impl Assets {
     }
 
     fn open_paths(base: &Path, mut paths: Vec<PathBuf>) -> Result<Self> {
+        let _stage = crate::frame_profile::load_stage("pk3_index");
         paths.sort_by_key(|p| p.file_name().unwrap_or_default().to_ascii_lowercase());
         if paths.is_empty() {
             bail!("No PK3 archives found in {}", base.display());
         }
         let mut entries = BTreeMap::new();
         let mut packs = Vec::new();
+        let mut indices = Vec::new();
         for path in &paths {
             let mut pack = ZipArchive::new(File::open(&path)?)
                 .with_context(|| format!("Invalid PK3: {}", path.display()))?;
             let p = packs.len();
+            let mut index = PackIndex::with_capacity(pack.len());
             for i in 0..pack.len() {
                 let entry = pack.by_index(i)?;
                 if !entry.is_dir() {
-                    entries.insert(normalize(entry.name()), (p, i));
+                    let name = Arc::<str>::from(normalize(entry.name()));
+                    entries.insert(name.clone(), (p, index.len()));
+                    index.push((name, i, entry.size(), entry.crc32()));
                 }
             }
             packs.push(pack);
+            indices.push(index);
         }
         Ok(Self {
+            materials: None,
+            indices,
             packs,
             paths,
             entries,
@@ -77,13 +100,16 @@ impl Assets {
     /// Reconstruct older identities with and without English, using the same
     /// core packs and available translations. Runtime mounting is unchanged.
     pub(crate) fn save_fingerprints(&mut self) -> Result<(String, Vec<String>)> {
+        let _stage = crate::frame_profile::load_stage("save_identities");
         let core = self
             .paths
             .iter()
             .filter(|p| !is_language_pack(p))
             .cloned()
             .collect::<Vec<_>>();
-        let identity = Self::open_paths(&self.base, core.clone())?.fingerprint()?;
+        if core.is_empty() {
+            bail!("No core PK3 archives found in {}", self.base.display());
+        }
         let mut legacy = vec![self.fingerprint()?];
         let mut languages = self
             .paths
@@ -104,26 +130,48 @@ impl Assets {
                 );
             }
         }
+        // Inactive translations may be missing or corrupt. Read each at most
+        // once, and never remount the entire game for a legacy save variant.
+        let mut cached = BTreeMap::new();
+        for path in &languages {
+            if !self.paths.contains(path) {
+                if let Ok(mut language) = Self::open_paths(&self.base, vec![path.clone()]) {
+                    cached.insert(path.clone(), language.indices.remove(0));
+                }
+            }
+        }
+        let variant = |mut paths: Vec<PathBuf>| -> Option<String> {
+            paths.sort_by_key(|p| p.file_name().unwrap_or_default().to_ascii_lowercase());
+            if paths == self.paths {
+                return None; // Already in legacy.
+            }
+            let mut entries = BTreeMap::new();
+            for path in &paths {
+                let index = self.paths.iter().position(|p| p == path)
+                    .map(|i| &self.indices[i]).or_else(|| cached.get(path))?;
+                for (name, _, size, crc) in index {
+                    entries.insert(name.as_ref(), (*size, *crc));
+                }
+            }
+            Some(digest(entries.into_iter().map(|(name, (size, crc))| (name, size, crc))))
+        };
+        let identity = variant(core.clone()).unwrap_or_else(|| legacy[0].clone());
         let mut bases = vec![core.clone()];
         for english in languages.iter().filter(|p| is_english_pack(p)) {
             let mut paths = core.clone();
             paths.push(english.clone());
             // Includes the previous save identity that kept English in the core.
-            if let Ok(fingerprint) = Self::open_paths(&self.base, paths.clone())
-                .and_then(|mut mounted| mounted.fingerprint())
-            {
+            if let Some(fingerprint) = variant(paths.clone()) {
                 legacy.push(fingerprint);
-                bases.push(paths);
             }
+            bases.push(paths);
         }
         for language in languages.iter().filter(|p| !is_english_pack(p)) {
             for base in &bases {
                 let mut paths = base.clone();
                 paths.push(language.clone());
                 // An unreadable inactive cache must not prevent launching.
-                if let Ok(fingerprint) = Self::open_paths(&self.base, paths)
-                    .and_then(|mut mounted| mounted.fingerprint())
-                {
+                if let Some(fingerprint) = variant(paths) {
                     legacy.push(fingerprint);
                 }
             }
@@ -134,20 +182,21 @@ impl Assets {
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.entries.keys().map(String::as_str)
+        self.entries.keys().map(AsRef::as_ref)
     }
     pub fn contains(&self, name: &str) -> bool {
-        self.entries.contains_key(&normalize(name))
+        self.entries.contains_key(normalize(name).as_str())
     }
     pub fn pack_count(&self) -> usize {
         self.packs.len()
     }
     pub fn read(&mut self, name: &str) -> Result<Vec<u8>> {
+        let _stage = crate::frame_profile::load_stage("pk3_read_and_inflate");
         let &(p, i) = self
             .entries
-            .get(&normalize(name))
+            .get(normalize(name).as_str())
             .with_context(|| format!("Asset not found: {name}"))?;
-        let entry = self.packs[p].by_index(i)?;
+        let entry = self.packs[p].by_index(self.indices[p][i].1)?;
         if entry.size() > MAX_ENTRY {
             bail!("Asset exceeds 128 MiB limit: {name}");
         }
@@ -240,11 +289,17 @@ mod tests {
         fs::create_dir_all(&dir)?;
         for (name, value) in [("pak0.pk3", b"old"), ("pak5.pk3", b"new")] {
             let mut z = zip::ZipWriter::new(File::create(dir.join(name))?);
+            z.add_directory("Textures/", zip::write::FileOptions::default())?;
             z.start_file("Textures/Test.ftx", zip::write::FileOptions::default())?;
             z.write_all(value)?;
             z.finish()?;
         }
         let mut a = Assets::open(&dir)?;
+        // Legacy SHA-256 for the normalized key, length and CRC of "new".
+        // A directory record must not shift the selected ZIP member.
+        let expected = "f1e13a14530aa4ea9c02f27c43e20cdbf1d382ec021114489a3704152dfc34f1";
+        assert_eq!(a.fingerprint()?, expected);
+        assert_eq!(a.save_fingerprints()?.0, expected);
         assert_eq!(a.read("TEXTURES\\test.ftx")?, b"new");
         assert!(a.read("missing").is_err());
         drop(a);

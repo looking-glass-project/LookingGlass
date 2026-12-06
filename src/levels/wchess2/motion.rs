@@ -209,9 +209,14 @@ impl Castle {
                 let at = p.feet + PLAYER_CENTER;
                 at.cmpge(lo).all() && at.cmple(hi).all()
             });
+            // fgamex86 Actor::Think 0x10022510 calls G_TouchTriggers (0x1007c610) only when
+            // actor flag 0x2f (touchtriggers) and flag 0x33 (origin changed since the last
+            // think, set at 0x100225e8) are both set. A stationary actor, such as the AI-off
+            // red knights posted at castle_frontdoor, never reaches the door's trigger field.
             let actor_touch = o.flags & 16 == 0
                 && self.saved.cast.iter().any(|a| {
-                    a.piece.active && a.piece.health > 0. && {
+                    a.piece.active && a.piece.health > 0.
+                        && a.last_feet.is_some_and(|l| l != a.piece.feet) && {
                         let at = a.piece.feet + Vec3::Z * 32.;
                         at.cmpge(lo).all() && at.cmple(hi).all()
                     }
@@ -264,6 +269,9 @@ impl Castle {
             if d.amount != before && (before == 0. || before == 1.) {
                 d.started = Some(self.saved.age);
             }
+        }
+        for a in &mut self.saved.cast {
+            a.last_feet = Some(a.piece.feet);
         }
     }
 }

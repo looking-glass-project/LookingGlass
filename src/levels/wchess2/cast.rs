@@ -39,6 +39,10 @@ pub(super) struct Actor {
     pub foe: Option<String>,
     pub walk: Option<Walk>,
     pub piece: CombatPiece,
+    /// Feet at the previous door step. Native Actor::Think (fgamex86 0x10022510)
+    /// only touches triggers after the origin changed since its last think.
+    #[serde(skip)]
+    pub last_feet: Option<Vec3>,
 }
 impl Actor {
     pub fn id(&self) -> usize {
@@ -157,6 +161,7 @@ pub(super) fn load(map: &Bsp) -> Result<Vec<Actor>> {
                 foe: None,
                 walk: None,
                 piece: p,
+                last_feet: None,
             });
         }
     }

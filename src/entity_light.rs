@@ -313,7 +313,14 @@ fn plane_light(cube: &mut [Vec3; 6], frame: &Frame, light: &SphereLight, inverse
 impl Shading {
     /// The colour bytes for one vertex (`FUN_004a5400` without dynamic lights, `FUN_004a4fb0` with).
     pub fn vertex(&self, position: Vec3, normal: Vec3) -> [u8; 3] {
-        let local = self.inverse * normal;
+        let mut local = self.inverse * normal;
+        // EXPERIMENT (not from alice.exe, which does not renormalise): skinned normals that two
+        // bones blend down to a few tenths of a unit (the lip corners) are restored to unit length,
+        // otherwise those vertices go dark and read as a smile.
+        let length = local.length();
+        if length > 1e-4 && length < 1. {
+            local /= length;
+        }
         let weight = local.abs();
         let face = |axis: usize| 2 * axis + usize::from(local[axis] < 0.);
         let mut c = self.cube[face(0)] * weight.x + self.cube[face(1)] * weight.y + self.cube[face(2)] * weight.z;

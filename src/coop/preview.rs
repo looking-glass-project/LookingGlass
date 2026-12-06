@@ -499,6 +499,13 @@ pub async fn run(assets: &mut Assets, options: &Options, launch: &Launch) -> Res
                 }
             }
             look.update(focused && !overlay && !launch.drive && playing, &mut yaw, &mut pitch);
+            if playing && !overlay && !launch.drive && !arena.stage.busy() && !arena.stage.story.busy() {
+                if let Some(body) = display.as_ref().map(|frame| &frame.players[local.index()]).filter(|b| b.stats.alive()) {
+                    if let Some(source) = arena.npcs.tether_source(body.player.eye()) {
+                        body.player.face_tether(&mut yaw, source, elapsed);
+                    }
+                }
+            }
             let flat = vec2(yaw.cos(), yaw.sin());
             let right = vec2(yaw.sin(), -yaw.cos());
             let direction = vec3(yaw.cos() * pitch.cos(), yaw.sin() * pitch.cos(), pitch.sin());
@@ -885,6 +892,7 @@ pub async fn run(assets: &mut Assets, options: &Options, launch: &Launch) -> Res
                 draw_phases[3] = section.elapsed().as_secs_f32()*1000.;
                 let section = Instant::now();
                 arena.npcs.draw(camera_eye, (target - camera_eye).normalize_or_zero(), &scene.atmosphere, false);
+                effects.impacts.draw(camera_eye);
                 let personal = &frame.players[local.index()].stats;
                 let body = &visual.players[local.index()];
                 let can_aim = !overlay && playing && personal.alive() && scripted.is_none()

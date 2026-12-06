@@ -635,7 +635,7 @@ impl Creature {
                 }
                 if visible && facing && self.cooldown == 0. {
                     if self.kind == Kind::Phantom
-                        && (distance < 110. || (distance > 150. && self.time >= duration))
+                        && (distance < 110. || self.time >= duration.min(0.45))
                     {
                         self.variant = usize::from(distance >= 110.);
                         self.set(Phase::Windup);
@@ -906,6 +906,14 @@ impl Creature {
             _ => {}
         }
     }
+    /// The beam endpoint is part of saved and replicated simulation state.
+    /// Match the actual eye, never a nearby partner or the spectator camera.
+    pub fn tether_source(&self, eye: Vec3) -> Option<Vec3> {
+        (self.kind == Kind::Phantom && self.health > 0. && self.phase == Phase::Ranged
+            && self.beam.is_some_and(|end| end.distance_squared(eye) < 1.))
+            .then(|| self.target(0).center)
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.detour.valid()

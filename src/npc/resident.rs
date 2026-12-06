@@ -113,6 +113,11 @@ impl Resident {
                         .resident_spawn
                         .unwrap_or_else(|| spawn.origin.x.to_bits() as usize),
                 );
+                if name == "hedge1" && spawn.resident_spawn.is_some_and(|id| {
+                    map.entities[id].get("classname").is_some_and(|c| c == "func_spawn")
+                }) {
+                    g.start_airborne();
+                }
                 if name == "grounds2"
                     && matches!(spawn.name.as_str(), "heartguard01" | "heartguard02")
                 {

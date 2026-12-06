@@ -50,6 +50,7 @@ mod gym;
 mod hud;
 mod input;
 mod interaction;
+mod impact_marks;
 mod inventory;
 mod jabberwock;
 mod ladybug;

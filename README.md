@@ -196,6 +196,7 @@ and bug-report requirements. Development shortcuts are under
 - [Installation](docs/INSTALL.md) and [controls](docs/CONTROLS.md)
 - [Campaign route audit](docs/CAMPAIGN_RUN_AUDIT.md) and [known issues](docs/KNOWN_ISSUES.md)
 - [Validation](docs/VALIDATION.md) and [save behavior](docs/SAVES.md)
+- [Combat regression checks](docs/COMBAT_CHECKS.md), [desktop load profiling](docs/LOAD_PROFILING.md) and [Switch maintainer notes](docs/SWITCH_HANDOFF.md)
 - [Release preparation](docs/RELEASE_PLAN.md)
 - [Code signing policy and privacy](docs/CODE_SIGNING.md) — application awaiting review; current preview unsigned
 - [Earlier development notes](docs/DEVELOPMENT_HISTORY.md)

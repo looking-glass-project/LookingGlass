@@ -823,6 +823,8 @@ impl Bolt {
         !t.start_solid && t.fraction >= 1. && self.age < 5.
     }
 }
+pub(crate) mod ground;
+
 /// Local steering only: checked headroom, body clearance and support under all four corners.
 fn walk(world: &World, feet: Vec3, delta: Vec3, scale: f32) -> Vec3 {
     let half = vec3(24., 24., 40.) * scale;
@@ -838,6 +840,11 @@ pub(crate) fn walk_body_liquids(
     delta: Vec3,
     half: Vec3,
     allowed: i32,
+) -> Vec3 {
+    step_supported(world, feet, delta, half, allowed, 18.)
+}
+pub(crate) fn step_supported(
+    world: &World, feet: Vec3, delta: Vec3, half: Vec3, allowed: i32, support_depth: f32,
 ) -> Vec3 {
     let lift = Vec3::Z * 16.;
     let center = feet + Vec3::Z * (half.z + 0.1);
@@ -860,8 +867,15 @@ pub(crate) fn walk_body_liquids(
         for y in [-half.y + 1., half.y - 1.] {
             let p = next + vec3(x, y, 2.);
             // A hull straddling a legal step still needs support on its lower side.
-            let support = world.sweep(p, p - Vec3::Z * 18., Vec3::ZERO);
+            // A zero-width ray on a shared brush edge misses both treads.
+            let pad = if support_depth > 18. { crate::collision::SKIN } else { 0. };
+            let support = world.sweep(p, p - Vec3::Z * support_depth, vec3(pad, pad, 0.));
             if support.start_solid || support.fraction >= 1. || support.normal.z < 0.65 {
+                return feet;
+            }
+            if support.fraction * support_depth > 18.
+                && world.liquid_at(p - Vec3::Z * (support.fraction * support_depth - 2.)) & !allowed != 0
+            {
                 return feet;
             }
         }

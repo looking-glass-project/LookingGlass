@@ -296,6 +296,17 @@ impl Player {
         self.immersion = Immersion::sample(world, self.feet);
         true
     }
+    /// Rotate along the shorter arc while held. Limit the rate even after
+    /// a long frame and leave pitch under the player's control.
+    pub fn face_tether(&self, yaw: &mut f32, source: Vec3, dt: f32) {
+        let delta = source - self.eye();
+        if delta.truncate().length_squared() < 1. { return; }
+        let diff = (delta.y.atan2(delta.x) - *yaw + std::f32::consts::PI)
+            .rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+        let limit = 5. * dt.clamp(0., 0.05);
+        *yaw += diff.clamp(-limit, limit);
+    }
+
     pub fn eye(&self) -> Vec3 {
         self.feet + Vec3::Z * EYE_HEIGHT
     }

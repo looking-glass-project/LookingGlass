@@ -165,6 +165,14 @@ pub(super) fn check(assets: &mut Assets) -> Result<()> {
                     peak = peak.max(g.feet.z);
                 }
                 g.validate()?;
+                if name == "wforest" {
+                    ensure!(
+                        world.liquid_at(g.target(0).center) & 8 == 0
+                            && world.liquid_at(g.feet + Vec3::Z * 4.) & 8 != 0
+                            && g.feet.z > start.z + 16.,
+                        "Submerged ambush: {start:?} -> {:?}", g.feet
+                    );
+                }
                 if name == "grounds2" {
                     ensure!(
                         peak - start.z > 350.,
@@ -247,15 +255,29 @@ pub(super) async fn native(assets: &mut Assets, mode: &str) -> Result<()> {
                 let saved: AmbushSave = serde_json::from_slice(&std::fs::read(path)?)?;
                 saved.cast.matches_placements(&scene.map, name, None)?;
                 npcs.restore(&saved.cast)?;
+                // The live simulation supplies visibility each frame. Imp
+                // targeting is transient, so reapply the writer's input.
+                npcs.notarget(true);
                 for _ in 0..240 {
                     npcs.update(1. / 60., &world, saved.eye);
                 }
-                ensure!(
-                    serde_json::to_value(npcs.snapshot())? == serde_json::to_value(saved.expected)?,
-                    "Magma activation/flight restart differs"
-                );
+                let actual = serde_json::to_value(npcs.snapshot())?;
+                let expected = serde_json::to_value(saved.expected)?;
+                if actual != expected {
+                    for (index, actor) in actual["actors"].as_array().unwrap().iter().enumerate() {
+                        let old = &expected["actors"][index];
+                        if actor != old {
+                            let fields: Vec<_> = actor.as_object().unwrap().keys()
+                                .filter(|k| actor[*k] != old[*k]).collect();
+                            anyhow::bail!("{name} trigger {i}, actor {index} {} differs on restart in {fields:?}",
+                                actor["spawn"]["model"]);
+                        }
+                    }
+                    anyhow::bail!("{name} trigger {i} restart differs outside the cast");
+                }
             } else {
                 npcs.restore(&initial)?;
+                npcs.notarget(true);
                 npcs.update(0., &world, eye);
                 ensure!(
                     serde_json::to_value(npcs.snapshot())? == serde_json::to_value(&initial)?,

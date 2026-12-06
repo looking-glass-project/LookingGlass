@@ -131,6 +131,27 @@ fn projectiles_contact_expire_and_cannot_start_through_a_wall() {
     assert!(g.shots.is_empty());
 }
 #[test]
+fn deep_lava_supports_the_body_and_cooling_resumes_on_land() {
+    let mut w = floor();
+    w.add_liquid(vec3(-500., -500., 0.), vec3(100., 500., 48.), 8, None);
+    w.set_dynamic(vec![crate::collision::Collider::box_bounds(
+        vec3(100., -500., 0.), vec3(1000., 500., 48.),
+    )]);
+    let mut g = actor();
+    g.notarget = true;
+    run(&mut g, &w, Vec3::ZERO, 120);
+    assert!((35. ..38.).contains(&g.feet.z), "{:?}", g.feet);
+    assert_eq!(w.liquid_at(g.target(0).center), 0);
+    for _ in 0..200 {
+        g.walk(&w, Vec3::X);
+        run(&mut g, &w, Vec3::ZERO, 1);
+    }
+    assert!(g.feet.x > 180. && g.feet.z >= 48., "{:?}", g.feet);
+    run(&mut g, &w, Vec3::ZERO, 1500);
+    assert_eq!(g.form, 2);
+}
+
+#[test]
 fn molten_walk_accepts_supported_lava_but_rejects_water_and_cliffs() {
     for mask in [8, 16, 32] {
         let mut w = floor();

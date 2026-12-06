@@ -246,6 +246,23 @@ impl Magma {
             }
             self.launched = true;
         }
+        // Deep lava can submerge the collision centre after placement.
+        // Keep the target, sight origin and drawn body together. Launch
+        // pads take precedence and the upward sweep respects ceilings.
+        let depth = 12. * self.scale;
+        let rise = Vec3::Z * (120. * DT * self.scale);
+        let surface = self.feet + Vec3::Z * depth;
+        if self.velocity.z <= 0. && world.liquid_at(surface - rise) == 8 {
+            self.velocity.z = 0.;
+            if world.liquid_at(surface) == 8 {
+                let b = self.target(0);
+                let trace = world.sweep(b.center, b.center + rise, b.half);
+                if !trace.start_solid {
+                    self.feet += rise * trace.fraction;
+                }
+            }
+            return;
+        }
         self.velocity.z = (self.velocity.z - 800. * DT).max(-800.);
         let b = self.target(0);
         let delta = self.velocity * DT;
@@ -261,6 +278,27 @@ impl Magma {
                 self.velocity = Vec3::ZERO;
             }
         }
+    }
+    fn walk(&mut self, world: &World, delta: Vec3) {
+        if delta == Vec3::ZERO {
+            return;
+        }
+        let body = self.target(0);
+        let point = self.feet + Vec3::Z * 4.;
+        if world.liquid_at(point) == 8 && world.liquid_at(point + delta) == 8 {
+            let across = world.sweep(body.center, body.center + delta, body.half);
+            if !across.start_solid && across.fraction >= 1. {
+                self.feet += delta;
+                return;
+            }
+            // Stop at the bank first. At exact brush boundaries a vertical
+            // step trace can miss the top face until the next stride.
+            if !across.start_solid && across.fraction > 0. {
+                self.feet += delta * across.fraction;
+                return;
+            }
+        }
+        self.feet = combat::step_supported(world, self.feet, delta, body.half, 8, 66.);
     }
     pub fn step(&mut self, world: &World, eye: Vec3, data: &impl Rig, out: &mut Feedback) {
         self.shots(world, eye, out);
@@ -291,7 +329,7 @@ impl Magma {
             }
         }
         let recoil = self.recoil.step(DT, world, self.target(0));
-        self.feet = combat::walk_body_liquids(world, self.feet, recoil, self.target(0).half, 8);
+        self.walk(world, recoil);
         let b = self.target(0);
         let (aim, notarget, _) = self.opponents.aim(
             world,
@@ -369,8 +407,7 @@ impl Magma {
                         * data.speed(MODEL, self.clip()).min(320.)
                         * self.scale
                         * DT;
-                    self.feet =
-                        combat::walk_body_liquids(world, self.feet, motion, self.target(0).half, 8);
+                    self.walk(world, motion);
                 }
             }
             Phase::Punch | Phase::Rock | Phase::Bash => {

@@ -603,7 +603,7 @@ impl Piece {
         } else {
             &[0.][..]
         } {
-            let next = crate::combat::walk_body(
+            let next = crate::combat::ground::walk(
                 world,
                 self.feet,
                 Quat::from_rotation_z(*angle) * direction * step * self.scale,

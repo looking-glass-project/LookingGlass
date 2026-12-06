@@ -7,11 +7,12 @@ use macroquad::prelude::Vec3;
 
 pub struct Effects {
     pub steam: Steam,
+    pub impacts: crate::impact_marks::Impacts,
     previous: Option<(u64,u64,u64)>,
 }
 impl Effects {
     pub fn load(assets: &mut Assets, map: &Bsp) -> Result<Self> {
-        Ok(Self { steam: Steam::load(assets,map)?, previous: None })
+        Ok(Self { steam: Steam::load(assets,map)?, impacts: Default::default(), previous: None })
     }
     pub fn update(&mut self, assets: &mut Assets, map: &Bsp, world: &World,
                   arena: &Arena, frame: &Frame, local: PlayerId, eye: Vec3) -> Result<()> {
@@ -25,6 +26,7 @@ impl Effects {
             // A checkpoint can re-enable emitters stopped by the theatre. Old
             // puffs must not follow the players back into the restored world.
             self.steam = Steam::load(assets,map)?;
+            self.impacts = Default::default();
         }
         let dt = elapsed(self.previous,stamp);
         self.previous = Some(stamp);
@@ -37,6 +39,8 @@ impl Effects {
         if let Some(p) = &interactions.pandemonium { p.gate_particles(&mut self.steam); }
         interactions.place_level_particles(&mut self.steam);
         let world_dt = super::world::world_dt(&frame.players, dt);
+        self.impacts.update(world, world_dt, &arena.visit_key,
+            &frame.players.each_ref().map(|p| (&p.stats, p.player.feet)));
         self.steam.update_clocks(dt,world_dt,eye,world);
         Ok(())
     }

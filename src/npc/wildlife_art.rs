@@ -4,6 +4,36 @@ use crate::{
     clockwork::Rig,
     wildlife::{Creature, Phase},
 };
+// A single batch of alternating links, built only while the simulation
+// reports an unobstructed connection. No extra network or asset data.
+fn draw_tether(from: Vec3, to: Vec3, camera: Vec3) {
+    let Some(axis) = (to - from).try_normalize() else { return };
+    let side = axis.cross(camera - from).try_normalize()
+        .unwrap_or_else(|| axis.any_orthonormal_vector());
+    let count = (from.distance(to) / 12.).ceil().clamp(1., 64.) as usize;
+    let step = (to - from) / count as f32;
+    let mut mesh = Mesh { vertices: Vec::with_capacity(count * 16),
+        indices: Vec::with_capacity(count * 48), texture: None };
+    for i in 0..count {
+        let at = from + step * (i as f32 + 0.5);
+        let width = if i % 2 == 0 { 3.2 } else { 1.8 };
+        let base = mesh.vertices.len() as u16;
+        for j in 0..8u16 {
+            let (s, c) = (j as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+            let edge = step * (c * 0.65) + side * (s * width);
+            let color = if s > 0. { Color::new(0.8, 0.94, 1., 1.) }
+                else { Color::new(0.28, 0.52, 0.68, 1.) };
+            for p in [at + edge, at + edge * 0.48] {
+                mesh.vertices.push(Vertex::new(p.x, p.y, p.z, 0., 0., color));
+            }
+            let a = base + j * 2;
+            let b = base + (j + 1) % 8 * 2;
+            mesh.indices.extend([a, b, a + 1, b, b + 1, a + 1]);
+        }
+    }
+    draw_mesh(&mesh);
+}
+
 pub(super) struct Art {
     effect: Option<crate::particles::Attached>,
     templates: BTreeMap<String, crate::particles::Attached>,
@@ -44,7 +74,7 @@ impl Art {
             if g.kind.jabber() {
                 beams.lightning(from, end, camera, (g.time-data.clips[g.clip()].frame_time).max(0.), 1000., false, atmosphere);
             } else {
-                draw_line_3d(from, end, Color::new(0.45, 0.75, 1., 0.7));
+                draw_tether(from, end, camera);
             }
         }
         if self.phase != Some(g.phase) || g.time < self.time {

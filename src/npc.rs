@@ -1078,11 +1078,14 @@ impl Model {
         }
     }
     fn draw_frozen(&self) {
+        self.draw_frozen_shell(None);
+    }
+    fn draw_frozen_shell(&self, radius: Option<f32>) {
         if let Some(art) = &self.frozen {
             for (mesh, visible) in self.meshes.iter().zip(&self.visible) {
                 if *visible {
                     if let Some(mesh) = mesh {
-                        art.draw(mesh);
+                        art.draw_shell(mesh, radius);
                     }
                 }
             }
@@ -2729,6 +2732,7 @@ impl Npcs {
                 }
             }
         }
+        let mut bodies = Vec::new();
         for actor in &mut self.actors {
             actor.electric = (actor.electric - dt.max(0.)).max(0.);
             if (self.owns_ladybugs && crate::pool::cinema::owns(&actor.spawn.name))
@@ -2762,7 +2766,8 @@ impl Npcs {
                 continue;
             }
             actor.ground(dt, world, &self.models[actor.model].data.meta);
-            if let Some(p) = &mut actor.resident {
+            if actor.resident.is_some() {
+                let p = actor.resident.as_mut().unwrap();
                 p.update(
                     dt,
                     world,
@@ -2771,6 +2776,17 @@ impl Npcs {
                     &mut feedback,
                 );
                 actor.yaw = p.yaw();
+                if p.active && p.health() > 0. {
+                    let half = p.target(0).half;
+                    let feet = match &mut p.body {
+                        resident::Body::Card(g) => Some(&mut g.feet),
+                        resident::Body::Diamond(g) => Some(&mut g.feet),
+                        _ => None,
+                    };
+                    if let Some(feet) = feet {
+                        bodies.push(combat::ground::Body { feet, half });
+                    }
+                }
                 continue;
             }
             if let Some(p) = &mut actor.clock {
@@ -2795,7 +2811,8 @@ impl Npcs {
                 actor.yaw = p.yaw;
                 continue;
             }
-            if let Some(piece) = &mut actor.chess {
+            if actor.chess.is_some() {
+                let piece = actor.chess.as_mut().unwrap();
                 piece.update(
                     dt,
                     world,
@@ -2804,6 +2821,12 @@ impl Npcs {
                     &mut feedback,
                 );
                 actor.yaw = piece.yaw;
+                if piece.active && piece.health > 0. && !piece.script_wait {
+                    bodies.push(combat::ground::Body {
+                        half: piece.kind.half() * piece.scale,
+                        feet: &mut piece.feet,
+                    });
+                }
                 continue;
             }
             if let Some(ant) = &mut actor.ant {
@@ -2817,7 +2840,8 @@ impl Npcs {
                 actor.yaw = ant.yaw;
                 continue;
             }
-            if let Some(guard) = &mut actor.guard {
+            if actor.guard.is_some() {
+                let guard = actor.guard.as_mut().unwrap();
                 let mut events = guard.advance(
                     dt,
                     world,
@@ -2832,6 +2856,12 @@ impl Npcs {
                         .map(|s| (s, guard.target(0).center)),
                 );
                 feedback.append(events);
+                if guard.health > 0. {
+                    bodies.push(combat::ground::Body {
+                        half: guard.target(0).half,
+                        feet: &mut guard.feet,
+                    });
+                }
             } else if actor.spawn.name == "return_insane2"
                 && !self.pupil_path.is_empty()
                 && actor.greeting <= 0.
@@ -2849,6 +2879,7 @@ impl Npcs {
                 actor.tick(dt, world, eye);
             }
         }
+        combat::ground::separate(world, &mut bodies, dt);
         feedback
     }
     pub fn loot_sources(&self) -> Vec<crate::loot::Source> {
@@ -2927,6 +2958,16 @@ impl Npcs {
             Some((id,snark,resident.active && resident.awake))
         })
     }
+    pub fn tether_source(&self, eye: Vec3) -> Option<Vec3> {
+        self.actors.iter().find_map(|actor| {
+            let r = actor.resident.as_ref()?;
+            match &r.body {
+                resident::Body::Wildlife(g) if r.active => g.tether_source(eye),
+                _ => None,
+            }
+        })
+    }
+
     pub fn targets(&self) -> Vec<combat::Target> {
         self.actors
             .iter()
@@ -4045,7 +4086,7 @@ impl Model {
             None,
         );
         if piece.frozen {
-            self.draw_frozen();
+            self.draw_frozen_shell(Some(crate::fire_imp::HALF.x * scale));
         }
     }
     fn draw_chess(

@@ -154,6 +154,29 @@ fn cover_blocks_cues_and_missed_attacks_do_not_replay() {
     }
 }
 #[test]
+fn ranged_hold_binds_only_the_selected_player_and_ends_at_cover() {
+    let mut g = make(Kind::Phantom);
+    let w = floor();
+    let eyes = [vec3(560., 0., 48.), vec3(300., 0., 48.)];
+    g.opponents.players = Some(eyes.map(|eye| crate::combat::PlayerTarget {
+        eye, alive: true, hidden: false,
+    }));
+    for _ in 0..600 {
+        run(&mut g, &w, eyes[0], 1);
+        if g.tether_source(eyes[1]).is_some() { break; }
+    }
+    let source = g.tether_source(eyes[1]).expect("Ranged hold never reached closer player");
+    assert!(g.tether_source(eyes[0]).is_none());
+    let player = crate::movement::Player::new(eyes[1] - Vec3::Z * 48.);
+    let mut yaw = 0.;
+    player.face_tether(&mut yaw, source, 1.);
+    assert!((yaw.abs() - 0.25).abs() < 0.001);
+    let cover = World::fixture(&[(vec3(170., -200., -100.), vec3(180., 200., 300.))]);
+    run(&mut g, &cover, eyes[0], 1);
+    assert!(g.tether_source(eyes[1]).is_none());
+}
+
+#[test]
 fn phantom_drains_will_and_chain_releases_on_cover_or_death() {
     let mut g = make(Kind::Phantom);
     g.set(Phase::Melee);

@@ -828,9 +828,18 @@ impl Steam {
                     spec.size.low *= factor;
                     spec.size.high *= factor;
                 }
+                // Every weapon altar, including the eyestaff piece altars (altar_eyestaff_staff
+                // etc.), shares the same tik emitters (supra.spr / metared.spr).
                 if crate::inventory::WEAPONS
                     .iter()
                     .any(|(id, _)| model == format!("altar_{id}.tik"))
+                    || matches!(
+                        model,
+                        "altar_eyestaff_staff.tik"
+                            | "altar_eyestaff_blade.tik"
+                            | "altar_eyestaff_eye.tik"
+                            | "altar_eyestaff_hook.tik"
+                    )
                 {
                     // Engine sprite size is texture width times scale (CE-verified), so the 32 px
                     // bam / 16 px metared plume is far smaller than this renderer's 64 px baseline.

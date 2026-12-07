@@ -343,10 +343,10 @@ pub async fn play(
                 ..Default::default()
             },
         );
-        skip.draw(ui, &if input.using_pad { crate::input::pad_label("A") } else { "Enter".into() });
+        skip.draw(ui, &if input.using_pad { ("A").to_string() } else { "Enter".into() });
         if !active {
             ui.paused(&if input.using_pad {
-                crate::input::pad_text("Start to resume film")
+                ("Start to resume film").to_string()
             } else {
                 "P to resume film".into()
             });

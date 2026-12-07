@@ -1793,7 +1793,7 @@ impl Menu {
                         self.draw_lettering(canvas, &cell, &b.text, selected);
                         cell.rect = Rect::new(r.right()-key_width, r.y, key_width, r.h);
                         let shown = if self.controls_pad {
-                            crate::input::pad_label(&self.draft.pad_bindings[row])
+                            (self.draft.pad_bindings[row]).to_string()
                         } else { self.draft.bindings[row].clone() };
                         self.draw_lettering(canvas, &cell, &shown, selected);
                     } else if page != Page::Video {
@@ -1851,12 +1851,12 @@ impl Menu {
                 canvas,
                 &if self.binding.is_some() {
                     if self.controls_pad {
-                        crate::input::pad_text("Press a button   Start / Esc cancel   Delete clear")
+                        ("Press a button   Start / Esc cancel   Delete clear").to_string()
                     } else {
                         "Press a key, mouse button or wheel   Esc cancels".to_owned()
                     }
                 } else if self.using_pad {
-                    crate::input::pad_text("D-pad / stick: browse   A: select   B: back")
+                    ("D-pad / stick: browse   A: select   B: back").to_string()
                 } else {
                     "Arrows adjust   Enter select   Esc cancel".to_owned()
                 },
@@ -1885,7 +1885,7 @@ impl Menu {
                 &if self.frontend || self.post_game {
                     "Tab: chapters".to_owned()
                 } else if self.using_pad {
-                    crate::input::pad_text("Tab: chapters   Start / B: back to game")
+                    ("Tab: chapters   Start / B: back to game").to_string()
                 } else {
                     "Tab: chapters   Esc: back to game".to_owned()
                 },
@@ -1945,7 +1945,7 @@ impl Menu {
             Self::draw_title(&title);
             let canvas = Canvas::new(w, h);
             let pulse = 0.75 + 0.25 * ((get_time() * 2.).sin() as f32);
-            self.ui.font.draw(canvas, &crate::input::pad_text(if input.using_pad { "Press Start" } else { "Press Enter" }),
+            self.ui.font.draw(canvas, &(if input.using_pad { "Press Start" } else { "Press Enter" }).to_string(),
                 Rect::new(160., 365., 320., 50.), 36., Color::new(1., 1., 1., pulse));
             let pressed = focused && get_time() - started > 0.3 && (is_key_pressed(KeyCode::Enter)
                 || is_key_pressed(KeyCode::Space) || is_key_pressed(KeyCode::KpEnter)

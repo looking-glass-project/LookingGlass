@@ -465,7 +465,7 @@ impl Hud {
                 &format!(
                     "{} - retry",
                     if input.using_pad {
-                        crate::input::pad_label("A")
+                        ("A").to_string()
                     } else {
                         input.label(prefs, "Enter")
                     }
@@ -476,7 +476,7 @@ impl Hud {
             );
             self.ui.center(
                 &if input.using_pad {
-                    crate::input::pad_text("Start - load a game or change options")
+                    ("Start - load a game or change options").to_string()
                 } else {
                     "Esc - load a game or change options".to_owned()
                 },
@@ -525,7 +525,7 @@ impl Hud {
         );
         self.ui.center(
             &if input.using_pad {
-                crate::input::pad_text("D-pad: select    A: equip    B: return")
+                ("D-pad: select    A: equip    B: return").to_string()
             } else {
                 format!(
                     "Arrows / click: select    {} / Esc: return",

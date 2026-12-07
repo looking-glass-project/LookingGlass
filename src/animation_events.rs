@@ -32,6 +32,20 @@ pub enum Command {
         name: String,
         enabled: bool,
     },
+    /// `swipeon <material> <tag1> <tag2> <life>`: a weapon trail ribbon between two tags.
+    Swipe {
+        material: String,
+        tags: [String; 2],
+        life: f32,
+    },
+    SwipeOff,
+    /// `earthquake <magnitude> <duration> [radius] [decay]` (server event, fgamex86 FUN_1006d750).
+    Earthquake {
+        magnitude: f32,
+        duration: f32,
+        radius: Option<f32>,
+        decay: bool,
+    },
     Gib {
         offset: [f32; 3],
         cap: String,
@@ -70,6 +84,16 @@ pub struct VisualState {
     pub removed: BTreeSet<String>,
     pub emitters: BTreeMap<String, bool>,
     pub hide_weapon: bool,
+    pub swipe: Option<Swipe>,
+}
+/// A weapon trail that is on, or is still fading after `swipeoff`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Swipe {
+    pub material: String,
+    pub tags: [String; 2],
+    pub life: f32,
+    pub on: f32,
+    pub off: Option<f32>,
 }
 pub fn matches(pattern: &str, name: &str) -> bool {
     pattern == "all"
@@ -88,9 +112,12 @@ fn command_name(s: &str) -> bool {
             | "removeattachedmodel"
             | "hideweapon"
             | "surface"
+            | "swipeon"
+            | "swipeoff"
             | "emitteron"
             | "emitteroff"
             | "spawngib"
+            | "earthquake"
     )
 }
 impl When {
@@ -205,6 +232,18 @@ impl Model {
                                 hidden: get(3) == "+nodraw",
                             }
                         }
+                        "swipeon" if client => Command::Swipe {
+                            material: get(2).trim_matches('"').into(),
+                            tags: [get(3).into(), get(4).into()],
+                            life: number(5, 0.4).clamp(0.01, 5.),
+                        },
+                        "swipeoff" if client => Command::SwipeOff,
+                        "earthquake" if server => Command::Earthquake {
+                            magnitude: number(2, 0.),
+                            duration: number(3, 0.),
+                            radius: (!get(4).is_empty()).then(|| number(4, 0.)),
+                            decay: number(5, 0.) != 0.,
+                        },
                         "emitteron" | "emitteroff" if client => Command::Emitter {
                             name: get(2).into(),
                             enabled: get(1) == "emitteron",
@@ -355,9 +394,27 @@ impl Model {
                 Command::Emitter { name, enabled } => {
                     out.emitters.insert(name.clone(), *enabled);
                 }
+                Command::Swipe { material, tags, life } => {
+                    out.swipe = Some(Swipe {
+                        material: material.clone(),
+                        tags: tags.clone(),
+                        life: *life,
+                        on: at,
+                        off: None,
+                    });
+                }
+                Command::SwipeOff => {
+                    if let Some(s) = &mut out.swipe {
+                        s.off.get_or_insert(at);
+                    }
+                }
                 _ => (),
             }
         }
+        out.swipe = out
+            .swipe
+            .take()
+            .filter(|s| s.off.is_none_or(|off| time - off <= s.life));
         out.attachments
             .retain(|tag, _| !expiry.get(tag).copied().unwrap_or(false));
         out

@@ -703,6 +703,7 @@ impl LevelController for Realm {
         };
         self.rebuild(map)?;
         w.set_dynamic(fixed.iter().cloned().chain(self.colliders()).collect());
+        w.set_bodies(self.cast_bodies());
         Ok(())
     }
     fn controlled(&self) -> bool {

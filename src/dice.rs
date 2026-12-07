@@ -19,7 +19,12 @@ const IDLE: [&str; 3] = ["idle_fly1", "idle1", "idle"];
 const MOVE: [&str; 3] = ["fly_fast", "walk_fast", "walk"];
 const MELEE: [&str; 3] = ["melee", "attack1", "melee1a"];
 const RANGED: [&str; 3] = ["ranged", "attack3", "attack2"];
-const SIZE: [f32; 3] = [1.25, 1.5, 2.8];
+/// Summon model scale: the tiki `scale` of c_demon_lesser / normal / king (1.0, 1.0, 1.4). FUN_10061030
+/// never calls setScale on the new actor (only the rift is scaled, by its own pip-total factor), so
+/// nothing is applied on top. The hull is the fixed tiki `setsize`.
+const SIZE: [f32; 3] = [1., 1., 1.4];
+/// Shield, poof and appear effects have no verified native scale; they keep their previous size.
+const FX_SIZE: [f32; 3] = [1.25, 1.5, 2.8];
 const HEALTH: [f32; 3] = [50., 100., 200.];
 const TOSS: &str = "sound/weapon/dice/dice_toss.wav";
 const OPEN: &str = "sound/weapon/dice/dice_rift_open.wav";
@@ -169,9 +174,23 @@ pub struct Die {
     pub position: Vec3,
     velocity: Vec3,
     pub age: f32,
-    resting: bool,
+    pub resting: bool,
     pub pip: u8,
+    /// Position at the previous 20 Hz physics frame and how far the next one has progressed;
+    /// the native client interpolates between server frames.
+    #[serde(skip)]
+    prev: Option<Vec3>,
+    #[serde(skip)]
+    blend: f32,
 }
+impl Die {
+    pub fn shown(&self) -> Vec3 {
+        self.prev
+            .map_or(self.position, |p| p.lerp(self.position, self.blend.clamp(0., 1.)))
+    }
+}
+/// fgame `sv_fps` 20: entity physics (FUN_10077790) runs once per 0.05 s server frame.
+const FRAME: f32 = 0.05;
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Phase {
     Appear,
@@ -210,19 +229,34 @@ pub struct Demon {
     recoil: combat::Recoil,
     #[serde(default)]
     shield: f32,
+    /// Seconds since the held target was last seen (Actor enemy memory, native default 30 s).
+    #[serde(default)]
+    unseen: f32,
+    /// Emerge launch velocity (FUN_10061030): (direction x 100, 50), ballistic until it lands.
+    #[serde(default)]
+    hop: Vec3,
+    /// Time since the last 20 Hz actor think.
+    #[serde(default)]
+    think: f32,
 }
 impl Demon {
-    fn scale(&self) -> f32 {
-        SIZE[self.kind]
-    }
     pub fn center(&self) -> Vec3 {
-        self.feet + Vec3::Z * 40. * self.scale()
+        self.feet + Vec3::Z * 40.
+    }
+    /// The tiki's `loopsound` for the current clip (volume 0.6, radius 256 in every demon tiki).
+    pub fn loop_sound(&self) -> Option<&'static str> {
+        match (self.kind, self.phase) {
+            (0, Phase::Idle | Phase::Appear) => Some("sound/character/demon/lesser/dmnlsr_flynrml.wav"),
+            (0, Phase::Move) => Some("sound/character/demon/lesser/dmnlsr_flyfast.wav"),
+            (1, Phase::Move) => Some("sound/character/demon/normal/dmnnrm_walkfast.wav"),
+            _ => None,
+        }
     }
     pub fn target(&self) -> Target {
         Target {
             id: SUMMON,
-            center: self.center(),
-            half: vec3(32., 32., 40.) * self.scale(),
+            center: self.feet + Vec3::Z * 40.,
+            half: vec3(32., 32., 40.),
         }
     }
     fn set(&mut self, phase: Phase) {
@@ -250,6 +284,27 @@ impl Demon {
         }
     }
 }
+/// The open rift before the summon steps out of it. `FUN_10060f80` posts event 0x101b5400
+/// (`FUN_10061300`, which spawns the actor through SafeSpawn and launches it) 3.0 s after the rift
+/// opens (`_DAT_1015cd54`); a failed spawn there closes the rift and refunds the will.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Rift {
+    /// Where the rift entity sits: the end of a point trace from 64 units above to 64 below the first
+    /// die (FUN_100605b0, mask 0x6180001). It never moves.
+    pub feet: Vec3,
+    pub kind: usize,
+    pub age: f32,
+    /// Where the summon is placed when it steps out (SafeSpawn around the rift, FUN_10061030).
+    #[serde(default)]
+    pub spawn: Option<Vec3>,
+}
+/// FUN_100605b0 sends the rift `resize` (postdelay 5.0, scaletime 0.5, start 1.0, end 0.01): it keeps
+/// its full size for 5 s, then shrinks to a hundredth over 0.5 s, and is removed at 10 s.
+fn rift_shrink(age: f32) -> f32 {
+    1. - (age - 5.).clamp(0., 0.5) / 0.5 * 0.99
+}
+/// Seconds between the rift opening and the summon stepping out of it.
+const EMERGE: f32 = 3.;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Bolt {
     position: Vec3,
@@ -278,20 +333,105 @@ pub struct State {
     #[serde(skip)]
     pub difficulty: crate::powerups::Difficulty,
     #[serde(default)]
+    frame: f32,
+    /// Seconds after the throw at which the rift opens. `DemonDice::Throw` (FUN_1005ef90) posts the
+    /// rift event (0x101b5458, FUN_10060f80) after the frame time plus the length of the throw
+    /// velocity scaled by 0.005, and FUN_100605b0 opens the rift at the first die wherever it is
+    /// by then. Checked in the running game: an unlocked throw (1.5) opened at 1.56 s, locked
+    /// ones at 2.1 to 2.4 s. Zero for saves from before this was traced.
+    #[serde(default)]
+    land: f32,
+    #[serde(default)]
     forced_king: bool,
     #[serde(default)]
     next_id: u32,
     pub dice: Vec<Die>,
+    /// Landed dice: w_throwndice's `smoke` animation hides the die and starts its smoke emitter
+    /// until the projectile's 8 second life ends.
+    #[serde(default)]
+    pub smoke: Vec<Smoke>,
     pub demon: Option<Demon>,
+    #[serde(default)]
+    pub rift: Option<Rift>,
+    /// The rift entity after the summon has stepped out of it. FUN_100605b0 creates it at the
+    /// SafeSpawn point and it never moves or follows the actor; it stays until its own remove event
+    /// 10.0 s after opening (_DAT_1015c1d8), whatever happens to the summon.
+    #[serde(default)]
+    pub glows: Vec<Rift>,
     bolts: Vec<Bolt>,
     #[serde(default)]
     pub beams: Vec<Beam>,
     seed: u32,
     pub cooldown: f32,
+    /// Seconds since the thrown dice reappeared in Alice's hand; negative while they are away.
+    #[serde(default = "no_regen")]
+    regen: f32,
     time: f32,
     accumulator: f64,
     #[serde(default)]
     world_accumulator: f64,
+    #[serde(skip)]
+    quake: Quake,
+}
+/// The native earthquake globals (fgamex86 `_DAT_101cd57c` end time and `_DAT_101cd580` magnitude).
+/// FUN_1006d750 sets them from the `earthquake` tiki event: the magnitude is scaled by
+/// `1 - max(0, distance - 50) / radius` (nothing happens beyond the radius), the end is now plus the
+/// duration, and with the decay flag a 0.1 s timer takes `magnitude / (duration * 10)` off each tick
+/// (FUN_100681f0). While it runs, the per-frame player update (FUN_100b82e0) writes a random
+/// `damage_angles` of x, y = rand(-1, 1) * magnitude * 2 and z = rand(-1, 1) * magnitude * 3; cgamex86
+/// subtracts it from the view angles before rebuilding the view axes (checked live: pitch, yaw, roll).
+#[derive(Clone, Debug, Default)]
+struct Quake {
+    mag: f32,
+    left: f32,
+    reduce: f32,
+    tick: f32,
+    clock: f32,
+    kick: Vec3,
+}
+impl Quake {
+    fn start(&mut self, mag: f32, duration: f32, radius: Option<f32>, decay: bool, distance: f32) {
+        let mut mag = mag;
+        if let Some(radius) = radius {
+            let gap = (distance - 50.).max(0.);
+            if radius < gap {
+                return;
+            }
+            mag *= 1. - gap / radius;
+        }
+        self.mag = mag;
+        self.left = duration;
+        self.reduce = if decay && duration > 0. { mag / (duration * 10.) } else { 0. };
+        self.tick = 0.;
+    }
+    fn step(&mut self, seed: &mut u32) {
+        if self.left <= 0. {
+            return;
+        }
+        self.left -= STEP;
+        self.tick += STEP;
+        while self.tick >= 0.1 {
+            self.tick -= 0.1;
+            self.mag = (self.mag - self.reduce).max(0.);
+        }
+        // The kick is rewritten every 20 Hz server frame.
+        self.clock += STEP;
+        if self.clock >= 0.05 || self.kick == Vec3::ZERO {
+            self.clock = 0.;
+            let mut roll = || {
+                *seed = seed.wrapping_mul(214013).wrapping_add(2531011);
+                ((*seed >> 16) & 0x7fff) as f32 / 32768.
+            };
+            self.kick = vec3(
+                (roll() * 2. - 1.) * self.mag * 2.,
+                (roll() * 2. - 1.) * self.mag * 2.,
+                (roll() * 2. - 1.) * self.mag * 3.,
+            );
+        }
+    }
+}
+fn no_regen() -> f32 {
+    99.
 }
 impl Default for State {
     fn default() -> Self {
@@ -299,19 +439,32 @@ impl Default for State {
             notarget: false,
             rage: false,
             difficulty: Default::default(),
+            frame: 0.,
+            land: 0.,
             forced_king: false,
             next_id: 0,
             dice: vec![],
+            smoke: vec![],
             demon: None,
+            rift: None,
+            glows: vec![],
             bolts: vec![],
             beams: vec![],
             seed: 0x6d2b79f5,
             cooldown: 0.,
+            regen: no_regen(),
             time: 0.,
             accumulator: 0.,
             world_accumulator: 0.,
+            quake: Quake::default(),
         }
     }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Smoke {
+    pub position: Vec3,
+    pub age: f32,
+    pub left: f32,
 }
 #[derive(Default)]
 pub struct Feedback {
@@ -340,10 +493,31 @@ pub fn tier(pips: &[u8]) -> usize {
     }
 }
 impl State {
+    /// Age of the hand reappearance burst, while it is still visible.
+    /// Camera angle kick in degrees (pitch, yaw, roll) while an earthquake runs.
+    pub fn view_kick(&self) -> Vec3 {
+        if self.quake.left > 0. { self.quake.kick } else { Vec3::ZERO }
+    }
+    pub fn return_age(&self) -> Option<f32> {
+        (0. ..1.9).contains(&self.regen).then_some(self.regen)
+    }
     pub fn ready(&self) -> bool {
-        self.cooldown <= 0. && self.dice.is_empty() && self.demon.is_none()
+        self.cooldown <= 0. && self.dice.is_empty() && self.demon.is_none() && self.rift.is_none()
     }
     pub fn throw(&mut self, count: u8, origin: Vec3, direction: Vec3) -> bool {
+        self.throw_at(count, origin, direction, None)
+    }
+    /// fgame `DemonDice::Throw` (FUN_1005ef90). Unlocked: the view forward times 300, scaled by
+    /// 0.005, launched at speed 300. Locked on an enemy (the pentagram target): the offset to it
+    /// plus half of sv_gravity upward, scaled by 0.005 and launched at the distance. Dice 2 and 3
+    /// leave 0.2 of a speed to the left and right of the first.
+    pub fn throw_at(
+        &mut self,
+        count: u8,
+        origin: Vec3,
+        direction: Vec3,
+        target: Option<Vec3>,
+    ) -> bool {
         if !self.ready()
             || !(1..=3).contains(&count)
             || !origin.is_finite()
@@ -354,20 +528,35 @@ impl State {
         self.time = 0.;
         self.forced_king = count == 3 && self.rage;
         self.cooldown = 6.;
+        self.regen = -1.;
         for i in 0..count {
             // Private deterministic generator: saving mid-throw cannot reroll a summon.
             self.seed ^= self.seed << 13;
             self.seed ^= self.seed >> 17;
             self.seed ^= self.seed << 5;
             let pip = (self.seed % 6 + 1) as u8;
-            let spread = (i as f32 - (count - 1) as f32 * 0.5) * 0.16;
+            let forward = direction.normalize_or_zero();
+            let (aim, speed) = match target.filter(|t| t.is_finite()) {
+                Some(t) => ((t - origin + Vec3::Z * 400.) * 0.005, (t - origin).length()),
+                None => (forward * 300. * 0.005, 300.),
+            };
+            if i == 0 {
+                self.land = FRAME + aim.length();
+            }
+            let right = forward.cross(Vec3::Z).normalize_or_zero();
+            let side = match i {
+                1 => -right * 0.2,
+                2 => right * 0.2,
+                _ => Vec3::ZERO,
+            };
             self.dice.push(Die {
                 position: origin,
-                velocity: Quat::from_rotation_z(spread) * direction.normalize_or_zero() * 200.
-                    + Vec3::Z * 110.,
+                velocity: (aim + side) * speed,
                 age: 0.,
                 resting: false,
                 pip,
+                prev: None,
+                blend: 1.,
             });
         }
         true
@@ -379,6 +568,7 @@ impl State {
                 && self.seed != 0
                 && (0.0..=6.).contains(&self.cooldown)
                 && (0.0..=9.).contains(&self.time)
+                && (0.0..=30.).contains(&self.land)
                 && self.accumulator.is_finite()
                 && self.accumulator.abs() < 0.01
                 && self.world_accumulator.is_finite()
@@ -391,6 +581,19 @@ impl State {
                 && (0.0..=8.1).contains(&d.age)
                 && (1..=6).contains(&d.pip)),
             "Invalid saved thrown dice"
+        );
+        ensure!(
+            self.rift.as_ref().is_none_or(|r| r.feet.is_finite()
+                && r.kind < 3
+                && (0.0..=EMERGE + 0.5).contains(&r.age)),
+            "Invalid saved Demon Dice rift"
+        );
+        ensure!(
+            self.glows.len() <= 8
+                && self.glows.iter().all(|r| r.feet.is_finite()
+                    && r.kind < 3
+                    && (0.0..=10.5).contains(&r.age)),
+            "Invalid saved Demon Dice rift"
         );
         if let Some(d) = &self.demon {
             ensure!(
@@ -413,6 +616,8 @@ impl State {
                     && (d.health > 0. || matches!(d.phase, Phase::Dead | Phase::Vanish))
                     && (0.0..=1e9).contains(&d.life)
                     && d.recoil.valid()
+                    && d.hop.is_finite()
+                    && d.hop.length_squared() <= 400_f32.powi(2)
                     && (0.0..=1.).contains(&d.shield)
                     && (0.0..=1e9).contains(&d.time)
                     && (0.0..=3.).contains(&d.cooldown)
@@ -539,8 +744,19 @@ impl State {
     ) {
         if real_active {
             self.cooldown = (self.cooldown - STEP).max(0.);
+            // fx_thrownweapon: the dice return half a second before the cycle ends and the
+            // reappearance burst plays on the hand, with weapon_reappear.wav.
+            if self.regen < 99. && self.cooldown <= 0.5 && self.dice.is_empty() && self.demon.is_none() && self.rift.is_none()
+            {
+                if self.regen < 0. {
+                    self.regen = 0.;
+                    out.sounds.push("sound/weapon/shared/weapon_reappear.wav");
+                }
+                self.regen = (self.regen + STEP).min(99.);
+            }
         }
         if world_active {
+            self.quake.step(&mut self.seed);
             self.beams.retain_mut(|b| {
                 b.life -= STEP;
                 b.life > 0.
@@ -595,43 +811,147 @@ impl State {
                 contact.is_none() && !wall.start_solid && wall.fraction >= 1. && b.age < 2.
             });
         }
+        if real_active {
+            self.smoke.retain_mut(|s| {
+                s.age += STEP;
+                s.age < s.left
+            });
+        }
         if real_active && !self.dice.is_empty() {
             self.time += STEP;
+            self.frame += STEP;
+            let step = self.frame >= FRAME;
+            if step {
+                self.frame -= FRAME;
+            }
             for die in &mut self.dice {
                 die.age += STEP;
                 if die.resting {
                     continue;
                 }
-                die.velocity.z -= 800. * STEP;
-                let end = die.position + die.velocity * STEP;
+                if !step {
+                    die.blend = self.frame / FRAME;
+                    continue;
+                }
+                die.prev = Some(die.position);
+                die.blend = self.frame / FRAME;
+                // FUN_10075b10: gravity (sv_gravity 800 times the entity's 1.0) is applied
+                // before the move, then the move is traced with the 8 unit box.
+                die.velocity.z -= 800. * FRAME;
+                let end = die.position + die.velocity * FRAME;
                 let hit = ctx.world.sweep(die.position, end, Vec3::splat(8.));
                 die.position = die.position.lerp(end, hit.fraction);
                 if hit.start_solid {
+                    die.velocity = Vec3::ZERO;
                     die.resting = true;
                 } else if hit.fraction < 1. {
                     if die.velocity.length() > 40. {
                         out.sounds.push(SOUNDS[3]);
                     }
-                    die.velocity =
-                        (die.velocity - hit.normal * 2. * die.velocity.dot(hit.normal)) * 0.4;
-                    die.position += hit.normal * 0.1;
-                    if hit.normal.z > 0.7 && die.velocity.length() < 50. {
+                    // movetype 10 clips with an overbounce of 1.5 (FUN_10075810): the normal
+                    // component reverses at half strength and tangential speed is kept; values
+                    // inside (-0.1, 0.1) snap to zero.
+                    let mut v = die.velocity - hit.normal * die.velocity.dot(hit.normal) * 1.5;
+                    for c in [&mut v.x, &mut v.y, &mut v.z] {
+                        if *c > -0.1 && *c < 0.1 {
+                            *c = 0.;
+                        }
+                    }
+                    die.velocity = v;
+                    // A floor steeper than 0.7 that leaves the die rising slower than 60 stops it.
+                    if hit.normal.z > 0.7 && v.z < 60. {
+                        die.velocity = Vec3::ZERO;
                         die.resting = true;
                     }
                 }
             }
-            if self.time >= 2. && self.dice.iter().all(|d| d.resting) || self.time >= 8. {
+            let landed = if self.land > 0. {
+                self.time >= self.land
+            } else {
+                self.time >= 2. && self.dice.iter().all(|d| d.resting)
+            };
+            if landed || self.time >= 8. {
                 let kind = if self.forced_king {
                     2
                 } else {
                     tier(&self.dice.iter().map(|d| d.pip).collect::<Vec<_>>())
                 };
                 let at = self.dice[0].position;
-                self.demon = spawn(ctx.world, at, kind).map(|feet| {
-                    let center = feet + Vec3::Z * 40. * SIZE[kind];
-                    let hostile = !enemies.iter().any(|t| {
-                        t.center.distance(center) < 1200. && visible(ctx.world, center, t.center)
-                    });
+                let ray = ctx
+                    .world
+                    .sweep(at + Vec3::Z * 64., at - Vec3::Z * 64., Vec3::ZERO);
+                let spot = (at + Vec3::Z * 64.).lerp(at - Vec3::Z * 64., ray.fraction);
+                self.rift = spawn(ctx.world, at, kind).map(|feet| Rift {
+                    feet: spot,
+                    kind,
+                    age: 0.,
+                    spawn: Some(feet),
+                });
+                if self.rift.is_none() {
+                    out.refund += combat::will_cost(6, false);
+                }
+                // Measured in the running game: the thrown dice are removed exactly 3.0 s after the rift opens.
+                let left = 3.;
+                // The opener die gets the `hide` animation (no emitter); the others play `smoke`.
+                // If no rift opens the first die smokes too.
+                let skip = usize::from(self.rift.is_some());
+                self.smoke.extend(
+                    self.dice
+                        .iter()
+                        .skip(skip)
+                        .map(|d| Smoke { position: d.position, age: 0., left }),
+                );
+                self.dice.clear();
+                self.land = 0.;
+                self.time = 0.;
+                // The `idle` clip plays dice_rift_open at the rift (volume 0.4, radius 512).
+                match &self.rift {
+                    Some(r) => out.spatial_sounds.push((OPEN, r.feet)),
+                    None => out.sounds.push(CLOSE),
+                }
+            }
+        }
+        if !world_active {
+            return;
+        }
+        if let Some(r) = &mut self.rift {
+            r.age += STEP;
+            if r.age >= EMERGE {
+                let (age, kind) = (r.age, r.kind);
+                let feet = r.spawn.unwrap_or(r.feet);
+                // An earlier rift can still be open if the last summon died quickly.
+                self.glows.push(Rift { spawn: None, ..r.clone() });
+                self.rift = None;
+                // FUN_100605b0: direction = normalize(normalize(player - rift).xy + (cos a, sin a))
+                // with a = rand/32767 * 1.5 - 0.75 rad in world axes; FUN_10061030 launches the actor at
+                // (direction x 100, 50) with its ground entity cleared. Walking summons only.
+                self.seed = self.seed.wrapping_mul(214013).wrapping_add(2531011);
+                let angle = ((self.seed >> 16) & 0x7fff) as f32 / 32767. * 1.5 - 0.75;
+                let toward = (alice.center - feet).truncate().normalize_or_zero();
+                let launch = (toward + Vec2::new(angle.cos(), angle.sin())).normalize_or_zero();
+                let hop = if kind == 0 {
+                    Vec3::ZERO
+                } else {
+                    (launch * 100.).extend(50.)
+                };
+                // The spawn point was validated when the rift opened.
+                self.demon = Some(feet).map(|feet| {
+                    let center = feet + Vec3::Z * 40.;
+                    // FUN_1005f730 picks the nearest visible valid actor out to a squared distance of
+                    // 5.0e8; with none the summon is told `enemy` and its enemy is Alice.
+                    let found = enemies
+                        .iter()
+                        .filter(|t| {
+                            t.center.distance_squared(center) < 5.0e8
+                                && visible(ctx.world, center, t.center)
+                        })
+                        .min_by(|a, b| {
+                            a.center
+                                .distance_squared(center)
+                                .total_cmp(&b.center.distance_squared(center))
+                        });
+                    let hostile = found.is_none();
+                    let first = found.map(|t| t.id).or(Some(alice.id));
                     Demon {
                         kind,
                         feet,
@@ -639,35 +959,54 @@ impl State {
                         health: HEALTH[kind],
                         phase: Phase::Appear,
                         time: 0.,
-                        life: 0.,
+                        life: age,
                         idle: 0.,
                         cooldown: 0.,
-                        target: None,
+                        target: first,
                         hostile,
                         fired: 0,
                         frozen: false,
                         recoil: Default::default(),
                         shield: 0.,
+                        unseen: 0.,
+                        hop,
+                        think: 0.,
                     }
                 });
-                if self.demon.is_none() {
-                    out.refund += combat::will_cost(6, false);
-                }
-                self.dice.clear();
-                self.time = 0.;
-                out.sounds
-                    .push(if self.demon.is_some() { OPEN } else { CLOSE });
             }
         }
-        if !world_active {
-            return;
+        for g in &mut self.glows {
+            let before = g.age;
+            g.age += STEP;
+            // FUN_100605b0 posts `dice_vortex_close` (the rift close sound, an alias of fx_rift.tik)
+            // to the rift 5.0 s after it opens, so it is heard at the rift.
+            if before < 5. && g.age >= 5. {
+                out.spatial_sounds.push((CLOSE, g.feet));
+            }
         }
+        self.glows.retain(|g| g.age < 10.);
         if let Some(d) = &mut self.demon {
             d.life = (d.life + STEP).min(1e9);
             d.shield = (d.shield - STEP).max(0.);
             d.feet += d.recoil.step(STEP, ctx.world, d.target());
-            if d.time == 0. && d.phase == Phase::Vanish {
-                out.sounds.push(CLOSE);
+            if d.hop != Vec3::ZERO {
+                d.hop.z -= crate::movement::GRAVITY * STEP;
+                let half = d.target().half;
+                let from = d.feet + Vec3::Z * half.z;
+                let delta = d.hop * STEP;
+                let trace = ctx.world.sweep(from, from + delta, half);
+                if trace.start_solid {
+                    d.hop = Vec3::ZERO;
+                } else {
+                    d.feet += delta * trace.fraction;
+                    if trace.fraction < 1. {
+                        if trace.normal.z > 0.7 {
+                            d.hop = Vec3::ZERO;
+                        } else {
+                            d.hop -= trace.normal * d.hop.dot(trace.normal).min(0.);
+                        }
+                    }
+                }
             }
             d.time += STEP;
             d.cooldown = (d.cooldown - STEP).max(0.);
@@ -688,6 +1027,9 @@ impl State {
                         if let Some(&path) = SOUNDS.iter().find(|&&p| p == path) {
                             out.spatial_sounds.push((path, d.center()));
                         }
+                    }
+                    if let crate::animation_events::Command::Earthquake { magnitude, duration, radius, decay } = event {
+                        self.quake.start(*magnitude, *duration, *radius, *decay, d.feet.distance(eye));
                     }
                 }
             }
@@ -716,9 +1058,20 @@ impl State {
             } else {
                 &enemies
             };
-            let center = d.center();
+            let center = d.target().center;
             let attacking = !matches!(d.phase, Phase::Idle | Phase::Move);
-            let target = targets.iter().find(|t| Some(t.id) == d.target).or_else(|| {
+            // Actor think: a remembered enemy is forgotten once it has gone unseen (vision distance
+            // 1200, 360 degree fov, line of sight) for the 30 s enemy memory.
+            let held = targets.iter().find(|t| Some(t.id) == d.target);
+            if let Some(t) = held {
+                if t.center.distance(center) < 1200. && visible(ctx.world, center, t.center) {
+                    d.unseen = 0.;
+                } else {
+                    d.unseen += STEP;
+                }
+            }
+            let held = held.filter(|_| d.unseen <= 30.);
+            let target = held.or_else(|| {
                 targets
                     .iter()
                     .filter(|t| {
@@ -730,6 +1083,9 @@ impl State {
                             .total_cmp(&b.center.distance_squared(center))
                     })
             });
+            if held.is_none() {
+                d.unseen = 0.;
+            }
             if let Some(t) = target {
                 d.idle = 0.;
                 d.target = Some(t.id);
@@ -738,6 +1094,9 @@ impl State {
                     .max(Vec3::ZERO)
                     .length();
                 let sees = visible(ctx.world, center, t.center);
+                // Native RANGE condition (FUN_10006f90): strict 3D distance between the two
+                // entity origins (feet), not the gap between hulls.
+                let range = (t.center - Vec3::Z * t.half.z - d.feet).length();
                 let angle = delta.y.atan2(delta.x);
                 let turn = (angle - d.yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
                     - std::f32::consts::PI;
@@ -856,7 +1215,7 @@ impl State {
                                 life: 0.1,
                                 kind: d.kind,
                             });
-                        } else if gap <= if d.kind == 2 { 135. } else { 125. } && turn.abs() < 1.2 {
+                        } else if melee_reaches(d, ctx.world, data, t) {
                             let (damage, kick) = match (d.kind, d.phase) {
                                 (0, _) => (10., 20.),
                                 (1, _) => (5., 30.),
@@ -877,39 +1236,81 @@ impl State {
                         }
                     }
                     if d.time >= timing.duration {
+                        // c_demonking.st: MELEE -> MELEE_CONTINUE needs CAN_SEE_ENEMY and RANGE 135,
+                        // else MELEE_ABORT; CHARGE_ATTACK_END -> MELEE needs sight and RANGE 120;
+                        // RANGE_ATTACK -> MELEE needs only RANGE 120. RANGE is origin distance.
                         let next = if d.kind == 2 && d.phase == Phase::Melee {
-                            if sees && gap < 135. {
+                            if sees && range < 135. {
                                 Phase::Follow
                             } else {
                                 Phase::Recover
                             }
-                        } else if d.phase == Phase::ChargeHit && gap < 120. {
+                        } else if d.kind == 2 && d.phase == Phase::ChargeHit && sees && range < 120. {
+                            Phase::Melee
+                        } else if d.kind == 2 && matches!(d.phase, Phase::Ice | Phase::Ranged) && range < 120. {
                             Phase::Melee
                         } else {
                             Phase::Move
                         };
                         d.set(next);
                     }
-                } else if d.cooldown <= 0. && sees && gap < 600. {
-                    self.seed = self.seed.wrapping_mul(214013).wrapping_add(2531011);
-                    let roll = (self.seed >> 16) & 0x7fff;
-                    let phase = if gap < [120., 125., 120.][d.kind] {
-                        if d.kind == 1 && roll % 2 == 0 {
-                            Phase::Claw
-                        } else {
-                            Phase::Melee
-                        }
-                    } else if d.kind == 2 {
-                        if gap > 450. && roll % 5 != 0 || roll % 3 == 0 {
-                            Phase::ChargeStart
-                        } else if roll % 2 == 0 {
-                            Phase::Ice
-                        } else {
-                            Phase::Ranged
-                        }
-                    } else {
-                        Phase::Ranged
+                } else if let Some(phase) = {
+                    // Actor think runs at sv_fps = 20; the .st conditions are evaluated once per
+                    // think. ANIM_DONE (actor flag 6, set by the animation-done event) needs the
+                    // chase clip to have completed a cycle since the state was entered.
+                    d.think += STEP;
+                    let thinking = d.think + 1e-6 >= 0.05;
+                    if thinking {
+                        d.think -= 0.05;
+                    }
+                    let anim_done = d.phase == Phase::Move && d.time >= timing.duration;
+                    let mut roll = |p: f32| {
+                        self.seed = self.seed.wrapping_mul(214013).wrapping_add(2531011);
+                        (((self.seed >> 16) & 0x7fff) as f32 / 32768.) < p
                     };
+                    if !thinking || !sees {
+                        None
+                    } else {
+                        match d.kind {
+                            // c_demonlesser.st CHASE / ATTACK
+                            0 => {
+                                if (anim_done && range < 115.) || (range < 600. && roll(0.2)) {
+                                    Some(if range < 120. { Phase::Melee } else { Phase::Ranged })
+                                } else {
+                                    None
+                                }
+                            }
+                            // c_demon_normal.st CHASE: CLAW (0.5), TAIL, RANGED, all ANIM_DONE
+                            1 => {
+                                if !anim_done {
+                                    None
+                                } else if range < 125. {
+                                    Some(if roll(0.5) { Phase::Claw } else { Phase::Melee })
+                                } else if range < 600. {
+                                    Some(Phase::Ranged)
+                                } else {
+                                    None
+                                }
+                            }
+                            // c_demonking.st CHASE / ATTACK
+                            _ => {
+                                if range < 120. {
+                                    Some(Phase::Melee)
+                                } else if anim_done && roll(0.6) {
+                                    Some(if range >= 450. && roll(0.8) {
+                                        Phase::ChargeStart
+                                    } else if roll(0.666) {
+                                        if roll(0.5) { Phase::Ice } else { Phase::Ranged }
+                                    } else {
+                                        Phase::ChargeStart
+                                    })
+                                } else {
+                                    None
+                                }
+                            }
+                        }
+                    }
+                } {
                     d.set(phase);
                     if data.events.is_empty() {
                         out.spatial_sounds.push((attack_sound(d), d.center()));
@@ -936,8 +1337,37 @@ impl State {
         }
     }
 }
-fn spawn(world: &World, at: Vec3, kind: usize) -> Option<Vec3> {
-    let half = vec3(32., 32., 40.) * SIZE[kind];
+/// Native `melee` event (fgamex86 FUN_10015440 -> FUN_100fe6e0, "MeleeAttack"). The event's vector
+/// argument is (half width, reach, box height). The segment starts at the named tag or the actor
+/// origin and runs `reach` along the tag axis or the facing, raised 50 units when untagged. The
+/// tiki's autoaim flag (every demon melee sets it) aims it at the enemy's origin with the same
+/// length. A world trace shortens it, then a box of +/-half width and -height..+height is swept
+/// along it and every body it touches is hit. Which struct holds the start origin (feet or
+/// centre) is not confirmed; the feet are used.
+fn melee_reaches(d: &Demon, world: &World, data: &Data, t: &Target) -> bool {
+    let (tag, width, reach, height) = match (d.kind, d.phase) {
+        (1, Phase::Melee) => ("tag_leftarm05", 32., 32., 32.),
+        (1, _) => ("", 32., 32., 32.),
+        (0, _) => ("", 32., 32., 32.),
+        _ => ("", 32., 125., 128.),
+    };
+    let (start, axis, lift) = if tag.is_empty() {
+        (d.feet, Quat::from_rotation_z(d.yaw) * Vec3::X, 50.)
+    } else {
+        let pose = data.tag(d, tag);
+        (pose.translation, pose.rotation * Vec3::X, 0.)
+    };
+    let length = (axis * reach + Vec3::Z * lift).length();
+    let aim = (t.center - Vec3::Z * t.half.z - start).normalize_or_zero();
+    let end = start + aim * length;
+    let hit = world.sweep(start, end, Vec3::ZERO);
+    let end = start.lerp(end, hit.fraction.clamp(0., 1.));
+    let mut half = t.half + vec3(width, width, height);
+    half.z = t.half.z + height;
+    combat::segment_box(start, end, t.center, half).is_some()
+}
+fn spawn(world: &World, at: Vec3, _kind: usize) -> Option<Vec3> {
+    let half = vec3(32., 32., 40.);
     for offset in [
         Vec3::ZERO,
         Vec3::X * 72.,
@@ -964,7 +1394,7 @@ fn spawn(world: &World, at: Vec3, kind: usize) -> Option<Vec3> {
 }
 fn move_demon(d: &mut Demon, world: &World, target: Vec3, speed: f32) -> bool {
     let half = d.target().half;
-    let center = d.center();
+    let center = d.feet + Vec3::Z * half.z;
     let delta = if d.kind == 0 {
         target - center
     } else {
@@ -1017,10 +1447,16 @@ pub struct Art {
     puppets: Vec<crate::npc::Puppet>,
     shield: crate::weapons::Prop,
     ice: crate::weapons::Prop,
+    rift_open: crate::weapons::Prop,
+    rift_full: crate::weapons::Prop,
+    flicker: Option<crate::particles::light_style::Style>,
     trails: Vec<crate::particles::Attached>,
     emitters: std::collections::BTreeMap<u32, crate::particles::Attached>,
     poof: Vec<crate::particles::Attached>,
     spawn: crate::particles::Attached,
+    /// w_throwndice `smoke` originemitter (firesmoke.spr, 7/s, 2.5 s life, scale 0.5 growing 0.4/s).
+    smoke: crate::particles::Attached,
+    smoke_forks: Vec<crate::particles::Attached>,
     pub atmosphere: std::cell::RefCell<crate::environment::Atmosphere>,
 }
 impl Art {
@@ -1066,11 +1502,20 @@ impl Art {
                 "idle",
                 specs,
             )?,
+            rift_open: crate::weapons::Prop::load_animation(assets, "fx_rift", "idle", specs)?,
+            rift_full: crate::weapons::Prop::load_animation(assets, "fx_rift", "fullsize", specs)?,
+            flicker: crate::particles::light_style::Style::load(
+                assets,
+                "gfx/light/demonportal_lighting.tga",
+            )?,
             trails,
             emitters: Default::default(),
             poof,
             spawn: crate::particles::Attached::load(assets, "fx_demonspawn", specs)?
                 .ok_or_else(|| anyhow::anyhow!("Missing demon spawn effect"))?,
+            smoke: crate::particles::Attached::load(assets, "w_throwndice", specs)?
+                .ok_or_else(|| anyhow::anyhow!("Missing thrown dice smoke"))?,
+            smoke_forks: vec![],
             atmosphere: Default::default(),
         })
     }
@@ -1078,7 +1523,7 @@ impl Art {
         if let Some(d) = &state.demon {
             let growth = match d.phase {
                 Phase::Appear => (d.time / 0.7).clamp(0.01, 1.),
-                Phase::Vanish => (1. - d.time / 0.5).max(0.),
+                Phase::Vanish => (1. - d.time / 0.5 * 0.9).max(0.1),
                 _ => 1.,
             };
             let (clip, looping) = d.clip();
@@ -1090,13 +1535,44 @@ impl Art {
                     translation: d.feet,
                     rotation: Quat::from_rotation_z(d.yaw),
                 },
-                [1.25, 1.5, 2.][d.kind] * growth,
+                growth,
                 fullbright,
             );
         }
     }
     pub fn effects(&mut self, state: &State, camera: Vec3) {
         let atmosphere = self.atmosphere.borrow();
+        if let Some(r) = &state.rift {
+            let pose = Transform {
+                translation: r.feet,
+                rotation: Quat::IDENTITY,
+            };
+            let (prop, looping) = if r.age < 1. {
+                (&mut self.rift_open, false)
+            } else {
+                (&mut self.rift_full, true)
+            };
+            for mesh in prop.meshes_at(pose, [1.25, 1.5, 2.][r.kind] * rift_shrink(r.age), true, r.age, looping) {
+                crate::render_fx::effect(mesh, crate::materials::Blend::Add);
+            }
+        }
+        // fgame FUN_100605b0: fx_rift plays `idle` (opening) then `fullsize` (posted 1.0 s later) at
+        // the point where the dice landed. The entity is fixed there and removed 10.0 s after opening.
+        for g in &state.glows {
+            let (prop, looping) = if g.age < 1. {
+                (&mut self.rift_open, false)
+            } else {
+                (&mut self.rift_full, true)
+            };
+            // The rift is scaled by its own pip-total factor (_DAT_101664d4, _DAT_1015ce58, _DAT_1015be20).
+            let pose = Transform {
+                translation: g.feet,
+                rotation: Quat::IDENTITY,
+            };
+            for mesh in prop.meshes_at(pose, [1.25, 1.5, 2.][g.kind] * rift_shrink(g.age), true, g.age, looping) {
+                crate::render_fx::effect(mesh, crate::materials::Blend::Add);
+            }
+        }
         if let Some(d) = &state.demon {
             let pose = Transform {
                 translation: d.center(),
@@ -1105,7 +1581,7 @@ impl Art {
             if d.shield > 0. {
                 for mesh in self
                     .shield
-                    .meshes_at(pose, d.scale(), true, 0.35 - d.shield, false)
+                    .meshes_at(pose, FX_SIZE[d.kind], true, 0.35 - d.shield, false)
                 {
                     for v in &mut mesh.vertices {
                         v.color[3] = (255. * (d.shield / 0.35)) as u8;
@@ -1113,10 +1589,32 @@ impl Art {
                     crate::render_fx::effect(mesh, crate::materials::Blend::AlphaAdd);
                 }
             }
+            // The tiki's own client emitters (lightning flares, flame jets/ball, ice breath) follow
+            // their animation events and tags.
+            let growth = match d.phase {
+                Phase::Appear => (d.time / 0.7).clamp(0.01, 1.),
+                Phase::Vanish => (1. - d.time / 0.5 * 0.9).max(0.1),
+                _ => 1.,
+            };
+            if !matches!(d.phase, Phase::Dead) {
+                let (clip, looping) = d.clip();
+                self.puppets[d.kind].draw_effects(
+                    clip,
+                    d.time,
+                    looping,
+                    Transform {
+                        translation: d.feet,
+                        rotation: Quat::from_rotation_z(d.yaw),
+                    },
+                    growth,
+                    camera,
+                    &atmosphere,
+                );
+            }
             if d.phase == Phase::Vanish {
                 self.poof[d.kind].draw(
                     d.time,
-                    d.scale(),
+                    FX_SIZE[d.kind],
                     |_, _| Transform {
                         translation: d.feet,
                         ..pose
@@ -1128,7 +1626,7 @@ impl Art {
             } else if d.phase == Phase::Appear {
                 self.spawn.draw(
                     d.time,
-                    d.scale(),
+                    FX_SIZE[d.kind],
                     |_, _| Transform {
                         translation: d.feet,
                         ..pose
@@ -1138,6 +1636,22 @@ impl Art {
                     &atmosphere,
                 );
             }
+        }
+        while self.smoke_forks.len() < state.smoke.len() {
+            self.smoke_forks.push(self.smoke.fork());
+        }
+        for (fork, s) in self.smoke_forks.iter_mut().zip(&state.smoke) {
+            fork.draw(
+                s.age,
+                1.,
+                |_, _| Transform {
+                    translation: s.position,
+                    rotation: Quat::IDENTITY,
+                },
+                |_, _, _| true,
+                camera,
+                &atmosphere,
+            );
         }
         self.emitters
             .retain(|id, _| state.bolts.iter().any(|p| p.id == *id));
@@ -1166,6 +1680,44 @@ impl Art {
                     &atmosphere,
                 );
         }
+    }
+}
+
+impl Art {
+    /// fx_demondice_lensflare: a 400-unit dynamic light on the rift, coloured by the
+    /// `demonportal_lighting` style image at 20 Hz.
+    pub fn lights(&self, state: &State) -> Vec<crate::lighting::Light> {
+        let waiting = state.rift.iter().filter(|r| r.age < 4.9).map(|r| crate::lighting::Light {
+            position: r.feet + Vec3::Z * 48.,
+            color: self.flicker.as_ref().map_or(Vec3::ONE, |s| s.sample(r.age))
+                * (r.age / 0.7).min(1.),
+            radius: 400.,
+            only_models: false,
+            additive: false,
+            flare: false,
+        });
+        // The lens flares on the rift are removed 4.9 s after it opens (event 0x101b8248).
+        let demon = state
+            .demon
+            .iter()
+            .filter(|d| d.phase != Phase::Dead)
+            .flat_map(|d| self.puppets[d.kind].effect_lights());
+        state
+            .glows
+            .iter()
+            .filter(|r| r.age < 4.9)
+            .map(|r| crate::lighting::Light {
+                position: r.feet + Vec3::Z * 48.,
+                color: self.flicker.as_ref().map_or(Vec3::ONE, |s| s.sample(r.age))
+                    * (r.age / 0.7).min(1.),
+                radius: 400.,
+                only_models: false,
+                additive: false,
+                flare: false,
+            })
+            .chain(waiting)
+            .chain(demon)
+            .collect()
     }
 }
 
@@ -1201,6 +1753,9 @@ pub fn check(assets: &mut Assets) -> Result<()> {
                 frozen: false,
                 recoil: Default::default(),
                 shield: 0.,
+                unseen: 0.,
+                hop: Vec3::ZERO,
+                think: 0.,
             }),
             ..Default::default()
         };
@@ -1362,6 +1917,9 @@ pub async fn render_check(assets: &mut Assets) -> Result<()> {
                 frozen: false,
                 recoil: Default::default(),
                 shield: 0.,
+                unseen: 0.,
+                hop: Vec3::ZERO,
+                think: 0.,
             });
             let center = visuals.dice.demon.as_ref().unwrap().center();
             ensure!(
@@ -1480,12 +2038,50 @@ mod tests {
                 frozen: false,
                 recoil: Default::default(),
                 shield: 0.,
+                unseen: 0.,
+                hop: Vec3::ZERO,
+                think: 0.,
             }),
             ..State::default()
         }
     }
     fn encoded(s: &State) -> serde_json::Value {
         serde_json::to_value(s).unwrap()
+    }
+    #[test]
+    fn earthquake_scales_by_distance_decays_and_stops_at_its_duration() {
+        let mut q = Quake::default();
+        // earthquake 0.5 1 2000 1 at 1050 units: 1 - 1000/2000 of the magnitude.
+        q.start(0.5, 1., Some(2000.), true, 1050.);
+        assert!((q.mag - 0.25).abs() < 1e-6 && (q.reduce - 0.025).abs() < 1e-6);
+        let mut seed = 1;
+        for _ in 0..60 {
+            q.step(&mut seed);
+            assert!(q.kick.x.abs() <= 0.5 + 1e-6 && q.kick.z.abs() <= 0.75 + 1e-6);
+        }
+        assert!(q.mag < 0.14 && q.left > 0.);
+        for _ in 0..62 {
+            q.step(&mut seed);
+        }
+        assert!(q.left <= 0.);
+        // Beyond the radius nothing starts.
+        let mut far = Quake::default();
+        far.start(1.5, 0.5, Some(2000.), true, 2100.);
+        assert!(far.left == 0.);
+    }
+    #[test]
+    fn king_tiki_earthquake_events_parse() {
+        let model = crate::animation_events::Model::parse(
+            "TIKI\nanimations\n{\nrun_attack1c a.ska\n{\nserver\n{\n1 melee 35 \"\" \"impale\" \"32 125 128\" 150 1\n1 earthquake 1.5 0.5 2000 1\n}\n}\n}\n",
+        )
+        .unwrap();
+        assert!(model.clips["run_attack1c"].iter().any(|e| e.command
+            == crate::animation_events::Command::Earthquake {
+                magnitude: 1.5,
+                duration: 0.5,
+                radius: Some(2000.),
+                decay: true
+            }));
     }
     #[test]
     fn watch_freezes_summons_and_their_bolts_but_thrown_dice_keep_rolling() {
@@ -1569,7 +2165,7 @@ mod tests {
         b.validate().unwrap();
         b.advance(0., &ctx, eye, &data());
         assert_eq!(saved, encoded(&b));
-        for _ in 0..500 {
+        for _ in 0..900 {
             let x = a.advance(STEP, &ctx, eye, &data());
             let y = b.advance(STEP, &ctx, eye, &data());
             assert_eq!(encoded(&a), encoded(&b));
@@ -1640,7 +2236,7 @@ mod tests {
                 let mut results = Vec::new();
                 for hz in [30, 60, 144] {
                     let mut s = demon(kind);
-                    let center = s.demon.as_ref().unwrap().center();
+                    let center = s.demon.as_ref().unwrap().target().center;
                     let target = Target {
                         id: 2,
                         center: center + Vec3::X * distance,
@@ -1721,7 +2317,7 @@ mod tests {
         let mut s = State::default();
         s.throw(1, eye, Vec3::X);
         let mut damage = 0.;
-        for _ in 0..1200 {
+        for _ in 0..2400 {
             for h in s.advance(STEP, &ctx, eye, &data()).hits {
                 assert_eq!(h.id, ALICE);
                 damage += h.damage;
@@ -1738,6 +2334,61 @@ mod tests {
         }
         assert_eq!(closes, 0); // Killed actors use death, not the idle dismissal rift.
         assert!(s.demon.is_none() && s.ready());
+    }
+    #[test]
+    fn emerging_walkers_hop_out_of_the_rift_and_land_unlike_fliers() {
+        let world = floor();
+        for kind in 0..3 {
+            let mut s = demon(kind);
+            let d = s.demon.as_mut().unwrap();
+            if kind != 0 {
+                d.hop = vec3(100., 0., 50.);
+            }
+            let start = d.feet;
+            for _ in 0..240 {
+                s.advance(
+                    1. / 120.,
+                    &Context { world: &world, targets: &[] },
+                    Vec3::Z * 60.,
+                    &data(),
+                );
+            }
+            let d = s.demon.as_ref().unwrap();
+            assert_eq!(d.hop, Vec3::ZERO, "kind {kind} never landed");
+            if kind != 0 {
+                assert!(d.feet.x - start.x > 5. && d.feet.x - start.x < 40.);
+                assert!(d.feet.z.abs() < 1.);
+            }
+        }
+    }
+    #[test]
+    fn rift_stays_where_it_opened_shrinks_at_five_seconds_and_goes_at_ten() {
+        let world = floor();
+        let ctx = Context { world: &world, targets: &[] };
+        let eye = Vec3::Z * 60.;
+        let mut s = State::default();
+        s.throw(1, eye, Vec3::X);
+        let mut fixed = None;
+        let mut moved = 0.;
+        let mut seen_after_five = false;
+        let far = vec3(0., 300., 60.);
+        for _ in 0..(14. / STEP) as usize {
+            let out = s.advance(STEP, &ctx, far, &data());
+            if let Some(r) = s.rift.as_ref().or(s.glows.last()) {
+                let at = *fixed.get_or_insert(r.feet);
+                assert_eq!(r.feet, at, "the rift entity never moves");
+                assert!(r.age < 10.01, "removed at 10 s");
+                seen_after_five |= r.age > 5.;
+            }
+            if let Some(d) = &s.demon {
+                moved = f32::max(moved, d.feet.distance(fixed.unwrap_or(d.feet)));
+            }
+            let _ = out;
+        }
+        assert!(seen_after_five && s.glows.is_empty());
+        assert!(moved > 20., "the summon walks away from the fixed rift");
+        assert_eq!(rift_shrink(4.9), 1.);
+        assert!((rift_shrink(5.5) - 0.01).abs() < 1e-6 && rift_shrink(7.) == rift_shrink(5.5));
     }
     #[test]
     fn notarget_removes_alice_from_hostile_demon_targets() {

@@ -97,7 +97,14 @@ impl Art {
         }
         material.bind();
     }
-    pub fn charge(&mut self, g: &Guard, data: &Data, camera: Vec3, atmosphere: &Atmosphere) {
+    pub fn charge(
+        &mut self,
+        g: &Guard,
+        data: &Data,
+        camera: Vec3,
+        atmosphere: &Atmosphere,
+        beams: &super::attack_fx::Art,
+    ) {
         let Some(effect) = &mut self.charge else {
             return;
         };
@@ -106,7 +113,10 @@ impl Art {
         }
         self.phase = Some(g.phase);
         self.time = g.time;
-        if g.kind != Kind::Heart || !matches!(g.phase, Phase::Charge | Phase::Slam) {
+        // The heart guard's tikis switch `powerup_fire1/2` and `powerup_light` on in fire_1_begin,
+        // fire2 and the charge clips (not only the charge phase) and draw `swipered` trails in
+        // its melee and twitch clips; the clip's own events decide.
+        if g.kind != Kind::Heart || g.frozen || g.health <= 0. {
             return;
         }
         let transform = Transform {
@@ -114,6 +124,22 @@ impl Art {
             rotation: Quat::from_rotation_z(g.yaw),
         };
         let clip = &data.clips[g.clip()];
+        let visual = data
+            .events
+            .visual(g.clip(), g.time, clip.duration(), clip.frame_time, false);
+        if let Some(swipe) = &visual.swipe {
+            let point = |t: f32, tag: &str| {
+                transform.point(data.tag(g.clip(), t, tag).translation * g.scale)
+            };
+            beams.swipe(
+                &swipe.material,
+                |t| (point(t, &swipe.tags[0]), point(t, &swipe.tags[1])),
+                g.time,
+                swipe.on,
+                swipe.off.unwrap_or(g.time),
+                swipe.life,
+            );
+        }
         effect.draw(
             g.time,
             g.scale,

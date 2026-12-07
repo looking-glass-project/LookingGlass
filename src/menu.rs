@@ -31,6 +31,7 @@ pub enum Page {
     ConfirmNew(Difficulty),
     ConfirmLoad(Slot),
     ConfirmSave(Slot),
+    ConfirmDelete(Slot),
 }
 impl Page {
     fn parent(self) -> Option<Self> {
@@ -39,14 +40,14 @@ impl Page {
             Self::Video | Self::Audio | Self::Game | Self::Controls => Some(Self::Settings),
             Self::Credits => Some(Self::Quit),
             Self::ConfirmNew(_) => Some(Self::NewGame),
-            Self::ConfirmLoad(_) | Self::ConfirmSave(_) => Some(Self::LoadSave),
+            Self::ConfirmLoad(_) | Self::ConfirmSave(_) | Self::ConfirmDelete(_) => Some(Self::LoadSave),
             _ => Some(Self::Main),
         }
     }
     fn layout(self) -> &'static str {
         match self {
             Self::Settings | Self::Video | Self::Audio | Self::Game | Self::Controls => "controls",
-            Self::LoadSave | Self::ConfirmLoad(_) | Self::ConfirmSave(_) => "loadsave",
+            Self::LoadSave | Self::ConfirmLoad(_) | Self::ConfirmSave(_) | Self::ConfirmDelete(_) => "loadsave",
             Self::NewGame | Self::ConfirmNew(_) => "newgame",
             Self::Quit => "quit",
             Self::Credits => "credits",
@@ -85,6 +86,9 @@ enum Click {
     Slot(usize),
     SaveSelection,
     LoadSelection,
+    SavePage(i32),
+    DeleteSelection,
+    Delete(Slot),
 }
 struct Button {
     rect: Rect,
@@ -94,6 +98,9 @@ struct Button {
     click: Click,
     lettering: Option<Lettering>,
     setting: Option<SettingView>,
+    /// Original hoversound/clicksound from the menu definition ("" = generic).
+    hover_sound: String,
+    click_sound: String,
 }
 #[derive(Clone)]
 struct SettingView {
@@ -172,7 +179,7 @@ impl Button {
             hover: "ui/buttons/apply_hover".into(),
             click,
             lettering: None,
-            setting: None,
+            setting: None, hover_sound: String::new(), click_sound: String::new(),
         }
     }
 }
@@ -205,6 +212,8 @@ impl Widget {
             click,
             lettering: Some(Lettering::from_widget(self)),
             setting: None,
+            hover_sound: self.value("hoversound").into(),
+            click_sound: self.value("clicksound").into(),
         }
     }
 }
@@ -274,6 +283,67 @@ fn menu_texture_path(
     texture::resolve(assets, key, specs)
 }
 
+/// Quake III's smooth value noise in [-1, 1], as used by `rgbGen/alphaGen wave noise`.
+/// The original's full-screen 640x480 frustum (fov_x = fov_y = `fov`), cut down to `glass`
+/// so the mirror's render target holds exactly the part the glass shows.
+fn glass_projection(glass: Rect, fov: f32) -> Mat4 {
+    let full = Mat4::perspective_rh_gl(fov.to_radians(), 1., 1., 4096.);
+    let half = glass.size() * 0.5;
+    let centre = glass.center();
+    let (ax, bx) = (320. / half.x, (320. - centre.x) / half.x);
+    let (ay, by) = (240. / half.y, (centre.y - 240.) / half.y);
+    let remap = Mat4::from_cols(
+        vec4(ax, 0., 0., 0.),
+        vec4(0., ay, 0., 0.),
+        vec4(0., 0., 1., 0.),
+        vec4(bx, by, 0., 1.),
+    );
+    remap * full
+}
+struct MirrorView {
+    matrix: Mat4,
+    target: RenderTarget,
+}
+impl Camera for MirrorView {
+    fn matrix(&self) -> Mat4 {
+        self.matrix
+    }
+    fn depth_enabled(&self) -> bool {
+        true
+    }
+    fn render_pass(&self) -> Option<RenderPass> {
+        Some(self.target.render_pass.clone())
+    }
+    fn viewport(&self) -> Option<(i32, i32, i32, i32)> {
+        None
+    }
+}
+fn menu_noise(x: f32) -> f32 {
+    let hash = |i: i32| {
+        let mut n = (i as u32).wrapping_mul(0x9e3779b1) ^ 0x85ebca6b;
+        n = (n ^ (n >> 15)).wrapping_mul(0x2c1b3c6d);
+        n ^= n >> 12;
+        (n & 0xffff) as f32 / 32767.5 - 1.
+    };
+    let (i, f) = (x.floor() as i32, x.fract());
+    let f = f * f * (3. - 2. * f);
+    hash(i) * (1. - f) + hash(i + 1) * f
+}
+/// The border art is GPL-licensed VorpalFix content, so it is read from the player's game data
+/// (`ui/border1_left.tga` in a pak, or a loose `border1_left.tga` next to the paks) and never
+/// bundled. Without it the pillarbox stays black.
+fn load_menu_border(assets: &mut Assets) -> Option<Texture2D> {
+    load_loose_texture(assets, "border1_left.tga")
+}
+/// A texture from a pak (`ui/<name>`) or, as the remaster ships these, loose beside the paks.
+fn load_loose_texture(assets: &mut Assets, name: &str) -> Option<Texture2D> {
+    let bytes = assets.read(&format!("ui/{name}")).ok()
+        .or_else(|| std::fs::read(assets.base.join(name)).ok())?;
+    let image = texture::decode_bytes(bytes, name).ok()?;
+    let texture = Texture2D::from_rgba8(image.width, image.height, &image.pixels);
+    texture.set_filter(FilterMode::Linear);
+    Some(texture)
+}
 fn main_background_glow(art: &str) -> bool {
     art.starts_with("ui/main/main") && art.ends_with("_glow")
 }
@@ -310,7 +380,7 @@ fn setting_buttons(widgets: &[Widget], page: Page) -> Vec<Button> {
         let (label, control) = setting_view(widgets, cvar)?;
         Some(Button { rect: bounds(label.rect, control.rect), text: label.value("title").into(),
             art: String::new(), hover: String::new(), click: Click::Row(row), lettering: None,
-            setting: Some(SettingView {label: label.clone(), control: control.clone()}) })
+            setting: Some(SettingView {label: label.clone(), control: control.clone()}), hover_sound: String::new(), click_sound: String::new() })
     }).collect()
 }
 
@@ -355,7 +425,8 @@ fn load_texture_geometry(assets: &mut Assets, path: &str, additive: bool) -> Res
     if additive {
         for p in im.pixels.chunks_exact_mut(4) {
             let a = p[0].max(p[1]).max(p[2]);
-            p[3] = ((p[3] as u16 * a as u16) / 255) as u8;
+            // GL_ONE GL_ONE ignores the file's alpha; the smoke trail's is ~half strength.
+            p[3] = if path.contains("smoke_trail") { a } else { ((p[3] as u16 * a as u16) / 255) as u8 };
             if a > 0 {
                 for c in &mut p[..3] {
                     *c = ((*c as u16 * 255) / a as u16) as u8;
@@ -386,12 +457,25 @@ pub struct Menu {
     pub frontend: bool,
     layouts: BTreeMap<String, Vec<Widget>>,
     textures: BTreeMap<String, Texture2D>,
+    /// Optional ornate side border for widescreen menus (VorpalFix's `border1_left.tga`).
+    border: Option<Texture2D>,
+    /// The console-style title screen shown once at launch (the remaster's loose `title_bg.tga`).
+    title: Option<Texture2D>,
     button_bounds: BTreeMap<String, (f32, f32)>,
+    /// Multi-stage or waved UI shaders (`ui/control/reflect_lightning`): `(image key, alphaGen wave)`.
+    stages: BTreeMap<String, Vec<(String, Option<crate::materials::Wave>)>>,
     binding_labels: BTreeMap<String, String>,
     map_titles: BTreeMap<String, String>,
     pub(crate) chapter_labels: crate::chapters::Labels,
     ui: std::rc::Rc<Ui>,
     selected: usize,
+    ui_sounds: usize,
+    /// Alice3D widget lightning (FUN_004c66e0): light radius = 4000 * noise(3t); thunder when > 2000.
+    lightning: f32,
+    thunder_wait: f32,
+    thunder_index: usize,
+    ui_cache: std::collections::HashMap<String, std::sync::Arc<[u8]>>,
+    ui_playing: Vec<rodio::Sink>,
     previous_pointer: Vec2,
     mouse_navigation: bool,
     draft: Preferences,
@@ -402,6 +486,7 @@ pub struct Menu {
     save_usable: [bool; 6],
     save_previews: [Option<Texture2D>; 6],
     save_selected: usize,
+    save_page: usize,
     save_film: save_screen::Film,
     controls_pad: bool,
     controls_page: usize,
@@ -413,6 +498,16 @@ pub struct Menu {
     material: crate::character::SkinMaterial,
 }
 impl Menu {
+    /// Play a front-end cue directly; the gameplay request queue is not drained in menus.
+    fn ui_cue(&mut self, audio: &audio::Audio, path: &str) {
+        let Some(bytes) = self.ui_cache.get(&path.to_lowercase().replace('\\', "/")) else { return };
+        if let Ok(Some(sink)) = audio.menu_sound(bytes.clone()) {
+            self.ui_playing.push(sink);
+        }
+        if self.ui_playing.len() > 8 {
+            self.ui_playing.remove(0).stop();
+        }
+    }
     pub fn load(assets: &mut Assets) -> Result<Self> {
         let specs = texture::read_materials(assets)?;
         let mut layouts = BTreeMap::new();
@@ -500,10 +595,34 @@ impl Menu {
         }
         let mut textures = BTreeMap::new();
         let mut button_bounds = BTreeMap::new();
+        let mut stages = BTreeMap::new();
         for name in names {
             let key = name.to_ascii_lowercase();
             if textures.contains_key(&key) {
                 continue;
+            }
+            if let Some(spec) = specs.get(&key).filter(|s| {
+                !name.starts_with("ui/main") && !name.contains("wick")
+                    && (s.stages.len() > 1 || s.stages.iter().any(|st| st.alpha.is_some()))
+            }) {
+                let mut layers = Vec::new();
+                for stage in &spec.stages {
+                    let Some(image) = stage.images.first() else { continue };
+                    let image_key = image.to_ascii_lowercase();
+                    if !textures.contains_key(&image_key) {
+                        if let Some(path) = menu_texture_path(assets, &specs, &image_key) {
+                            let (texture, _) = load_texture_geometry(assets, &path, false)?;
+                            textures.insert(image_key.clone(), texture);
+                        }
+                    }
+                    if textures.contains_key(&image_key) {
+                        layers.push((image_key, stage.alpha.clone()));
+                    }
+                }
+                if !layers.is_empty() {
+                    stages.insert(key.clone(), layers);
+                    continue;
+                }
             }
             if let Some(candidate) = menu_texture_path(assets, &specs, &key) {
                 let additive = specs.get(&key).is_some_and(|s| s.stages.first()
@@ -558,11 +677,29 @@ impl Menu {
             layouts,
             textures,
             button_bounds,
+            stages,
             binding_labels,
             map_titles,
             chapter_labels,
             ui: Ui::load(assets)?,
             selected: 0,
+            ui_sounds: 0,
+            lightning: 0.,
+            thunder_wait: 0.,
+            thunder_index: 0,
+            ui_cache: {
+                let mut cache = std::collections::HashMap::new();
+                let names = (1..=5).map(|i| format!("hover_{i}")).chain((1..=4).map(|i| format!("click_{i}"))).chain((1..=3).map(|i| format!("thunder_{i}")))
+                    .chain(["loadsave", "new", "quit", "controls"].iter().flat_map(|n| [format!("{n}_h"), format!("{n}_c")]));
+                for name in names {
+                    let path = format!("sound/ui/{name}.wav");
+                    if let Ok(bytes) = assets.read(&path) {
+                        cache.insert(path, std::sync::Arc::<[u8]>::from(bytes));
+                    }
+                }
+                cache
+            },
+            ui_playing: Vec::new(),
             previous_pointer: Vec2::splat(-10000.),
             mouse_navigation: false,
             draft: Preferences::default(),
@@ -573,7 +710,10 @@ impl Menu {
             save_usable: [false; 6],
             save_previews: Default::default(),
             save_selected: 0,
+            save_page: 0,
             save_film: save_screen::Film::load(assets)?,
+            border: load_menu_border(assets),
+            title: load_loose_texture(assets, "title_bg.tga"),
             controls_pad: false,
             controls_page: 0,
             using_pad: false,
@@ -644,6 +784,36 @@ impl Menu {
     pub fn close(&mut self) {
         self.page = None;
         self.save_film.stop();
+    }
+    /// `tcMod scroll 0 0.1`: the texture wraps vertically, drawn as two slices.
+    fn scrolling_art(&self, canvas: Canvas, name: &str, rect: Rect, offset: f32) {
+        let Some(t) = self.textures.get(&name.to_ascii_lowercase()) else { return };
+        let r = canvas.rect(rect);
+        let off = offset.rem_euclid(1.);
+        let h = t.height();
+        for (source_y, source_h, dest_y, dest_h) in [
+            (off * h, (1. - off) * h, 0., (1. - off) * r.h),
+            (0., off * h, (1. - off) * r.h, off * r.h),
+        ] {
+            if source_h < 0.5 {
+                continue;
+            }
+            // The original adds the trail over the wall (GL_ONE GL_ONE); the stock alpha
+            // pipeline is dimmer, so draw each slice twice to stand out like on PC.
+            for _ in 0..2 {
+                draw_texture_ex(
+                    t,
+                    r.x,
+                    r.y + dest_y,
+                    WHITE,
+                    DrawTextureParams {
+                        dest_size: Some(vec2(r.w, dest_h)),
+                        source: Some(Rect::new(0., source_y, t.width(), source_h)),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
     }
     fn art(&self, canvas: Canvas, name: &str, rect: Rect, alpha: f32) {
         if let Some(t) = self.textures.get(&name.to_ascii_lowercase()) {
@@ -779,7 +949,7 @@ impl Menu {
             hover: "ui/back_button_hover".into(),
             click: Click::Back,
             lettering: None,
-            setting: None,
+            setting: None, hover_sound: String::new(), click_sound: String::new(),
         });
         let mut buttons = match page {
             Page::Main => {
@@ -851,18 +1021,20 @@ impl Menu {
                     Some(w.button(click))
                 })
                 .collect(),
-            Page::ConfirmNew(_) | Page::ConfirmLoad(_) | Page::ConfirmSave(_) => {
+            Page::ConfirmNew(_) | Page::ConfirmLoad(_) | Page::ConfirmSave(_) | Page::ConfirmDelete(_) => {
                 let action = match page {
                     Page::ConfirmNew(d) => Action::NewGame(d),
                     Page::ConfirmLoad(s) => Action::Load(s),
                     Page::ConfirmSave(s) => Action::Save(s),
+                    Page::ConfirmDelete(_) => Action::Resume,
                     _ => unreachable!(),
                 };
+                let yes = match page { Page::ConfirmDelete(s) => Click::Delete(s), _ => Click::Action(action) };
                 vec![
                     Button::text(
                         Rect::new(205., 264., 100., 35.),
                         "Yes",
-                        Click::Action(action),
+                        yes,
                     ),
                     Button::text(Rect::new(335., 264., 100., 35.), "No", Click::Back),
                 ]
@@ -876,13 +1048,16 @@ impl Menu {
                         hover: String::new(),
                         click: Click::Slot(i),
                         lettering: None,
-                        setting: None,
+                        setting: None, hover_sound: String::new(), click_sound: String::new(),
                     })
                     .collect::<Vec<_>>();
                 buttons.push(self.button_named("loadsave", "LoadingButton", Click::LoadSelection));
                 if !self.frontend {
                     buttons.push(self.button_named("loadsave", "SaveButton", Click::SaveSelection));
                 }
+                buttons.push(self.button_named("loadsave", "DeleteButton", Click::DeleteSelection));
+                buttons.push(self.button_named("loadsave", "PrevButton", Click::SavePage(-1)));
+                buttons.push(self.button_named("loadsave", "NextButton", Click::SavePage(1)));
                 buttons.push(back());
                 buttons
             }
@@ -906,7 +1081,7 @@ impl Menu {
                     hover: String::new(),
                     click: Click::Device,
                     lettering: None,
-                    setting: None,
+                    setting: None, hover_sound: String::new(), click_sound: String::new(),
                 }];
                 let start = self.controls_page * 8;
                 for (row, (label, _)) in BINDINGS.iter().enumerate().skip(start).take(8) {
@@ -917,7 +1092,7 @@ impl Menu {
                         hover: String::new(),
                         click: Click::Row(row),
                         lettering: None,
-                        setting: None,
+                        setting: None, hover_sound: String::new(), click_sound: String::new(),
                     });
                 }
                 if self.controls_pad && self.controls_page == BINDINGS.len().div_ceil(8) {
@@ -932,7 +1107,7 @@ impl Menu {
                             hover: String::new(),
                             click: Click::Row(BINDINGS.len() + i),
                             lettering: None,
-                            setting: None,
+                            setting: None, hover_sound: String::new(), click_sound: String::new(),
                         });
                     }
                 }
@@ -978,7 +1153,34 @@ impl Menu {
                     // Mute is a Rust feature without an original widget.
                     buttons.push(Button { rect: Rect::new(68., 298., 220., 24.),
                         text: "Mute".into(), art: String::new(), hover: String::new(),
-                        click: Click::Row(2), lettering: None, setting: None });
+                        click: Click::Row(2), lettering: None, setting: None, hover_sound: String::new(), click_sound: String::new() });
+                }
+                if page == Page::Video {
+                    // Texture filtering is a Rust feature without an original widget.
+                    let below = buttons.iter().map(|b| b.rect.bottom()).fold(0., f32::max);
+                    let left = buttons.iter().map(|b| b.rect.x).fold(f32::MAX, f32::min);
+                    let level = self.draft.anisotropy;
+                    buttons.push(Button { rect: Rect::new(left, below + 14., 260., 26.),
+                        text: format!("Texture Filtering: {}", if level == 1 { "Standard".to_owned() } else { format!("{level}x") }),
+                        art: String::new(), hover: String::new(),
+                        click: Click::Row(2), lettering: None, setting: None, hover_sound: String::new(), click_sound: String::new() });
+                    let msaa = self.draft.msaa;
+                    buttons.push(Button { rect: Rect::new(left, below + 14. + 30., 260., 26.),
+                        text: format!("Anti-Aliasing: {}", if msaa == 1 { "Off".to_owned() } else { format!("{msaa}x MSAA") }),
+                        art: String::new(), hover: String::new(),
+                        click: Click::Row(3), lettering: None, setting: None, hover_sound: String::new(), click_sound: String::new() });
+                    buttons.push(Button { rect: Rect::new(left, below + 14. + 60., 260., 26.),
+                        text: format!("HUD Position: {}", if self.draft.console_hud { "Console" } else { "Standard" }),
+                        art: String::new(), hover: String::new(),
+                        click: Click::Row(4), lettering: None, setting: None, hover_sound: String::new(), click_sound: String::new() });
+                    buttons.push(Button { rect: Rect::new(left, below + 14. + 90., 260., 26.),
+                        text: format!("FPS Counter: {}", match (self.draft.show_fps, self.draft.fps_detail, self.draft.fps_debug) { (false, _, _) => "Off", (true, false, _) => "On", (true, true, false) => "Detailed", (true, true, true) => "Debug" }),
+                        art: String::new(), hover: String::new(),
+                        click: Click::Row(5), lettering: None, setting: None, hover_sound: String::new(), click_sound: String::new() });
+                    buttons.push(Button { rect: Rect::new(left, below + 14. + 120., 260., 26.),
+                        text: format!("FPS Backdrop: {}", if self.draft.fps_plate { "On" } else { "Off" }),
+                        art: String::new(), hover: String::new(),
+                        click: Click::Row(6), lettering: None, setting: None, hover_sound: String::new(), click_sound: String::new() });
                 }
                 let group = match page {
                     Page::Video => "group_video", Page::Audio => "group_audio", _ => "group_game",
@@ -994,7 +1196,7 @@ impl Menu {
         };
         // Adapted dialogs and paging have no original layout. Reuse the original
         // generic button lettering, while keeping their own rectangles and actions.
-        if matches!(page, Page::ConfirmNew(_) | Page::ConfirmLoad(_) | Page::ConfirmSave(_) | Page::Credits) {
+        if matches!(page, Page::ConfirmNew(_) | Page::ConfirmLoad(_) | Page::ConfirmSave(_) | Page::ConfirmDelete(_) | Page::Credits) {
             if let Some(template) = self.layouts["controls"].iter().find(|w|
                 w.kind == "Button" && w.value("stuffcommand").contains("ui_setcvars")) {
                 for b in &mut buttons {
@@ -1067,6 +1269,30 @@ impl Menu {
                 .rem_euclid(SIZES.len() as i32) as usize
             }
             (Page::Video, 1) => self.draft.fullscreen = !self.draft.fullscreen,
+            (Page::Video, 2) => {
+                let levels = [1u32, 2, 4, 8, 16];
+                let at = levels.iter().position(|l| *l == self.draft.anisotropy).unwrap_or(0) as i32;
+                let next = (at + if delta < 0. { -1 } else { 1 }).rem_euclid(levels.len() as i32) as usize;
+                self.draft.anisotropy = levels[next];
+            }
+            (Page::Video, 3) => {
+                let levels = [1u32, 2, 4, 8];
+                let at = levels.iter().position(|l| *l == self.draft.msaa).unwrap_or(0) as i32;
+                let next = (at + if delta < 0. { -1 } else { 1 }).rem_euclid(levels.len() as i32) as usize;
+                self.draft.msaa = levels[next];
+            }
+            (Page::Video, 4) => self.draft.console_hud = !self.draft.console_hud,
+            (Page::Video, 5) => {
+                // Off -> On (frames and CPU) -> Detailed (adds draws, vertices and the stage split)
+                // -> Debug (adds every profiler row).
+                match (self.draft.show_fps, self.draft.fps_detail, self.draft.fps_debug) {
+                    (false, _, _) => (self.draft.show_fps, self.draft.fps_detail, self.draft.fps_debug) = (true, false, false),
+                    (true, false, _) => (self.draft.fps_detail, self.draft.fps_debug) = (true, false),
+                    (true, true, false) => self.draft.fps_debug = true,
+                    (true, true, true) => (self.draft.show_fps, self.draft.fps_detail, self.draft.fps_debug) = (false, false, false),
+                }
+            }
+            (Page::Video, 6) => self.draft.fps_plate = !self.draft.fps_plate,
             (Page::Audio, 0) => {
                 self.draft_audio.music = (self.draft_audio.music + delta * 0.05).clamp(0., 1.)
             }
@@ -1080,7 +1306,7 @@ impl Menu {
             (Page::Game, 1) => self.draft.invert_mouse = !self.draft.invert_mouse,
             (Page::Game, 2) => {
                 self.draft.camera_distance =
-                    (self.draft.camera_distance + delta * 10.).clamp(80., 220.)
+                    (self.draft.camera_distance + delta * 10.).clamp(76., 192.)
             }
             (Page::Game, 3) => self.draft.always_run = !self.draft.always_run,
             (Page::Game, 4) => self.draft.subtitles = !self.draft.subtitles,
@@ -1118,7 +1344,7 @@ impl Menu {
             (Page::Audio, 0) => Some(self.draft_audio.music),
             (Page::Audio, 1) => Some(self.draft_audio.effects),
             (Page::Game, 0) => Some((self.draft.sensitivity - 0.2) / 2.8),
-            (Page::Game, 2) => Some(((self.draft.camera_distance - 80.) / 140.).clamp(0., 1.)),
+            (Page::Game, 2) => Some(((self.draft.camera_distance - 76.) / 116.).clamp(0., 1.)),
             (Page::Controls, row) if row == BINDINGS.len() => {
                 Some((self.draft.pad_sensitivity - 0.2) / 2.8)
             }
@@ -1134,7 +1360,7 @@ impl Menu {
             (Page::Audio, 0) => self.draft_audio.music = v,
             (Page::Audio, 1) => self.draft_audio.effects = v,
             (Page::Game, 0) => self.draft.sensitivity = 0.2 + v * 2.8,
-            (Page::Game, 2) => self.draft.camera_distance = 80. + v * 140.,
+            (Page::Game, 2) => self.draft.camera_distance = 76. + v * 116.,
             (Page::Controls, row) if row == BINDINGS.len() => {
                 self.draft.pad_sensitivity = 0.2 + v * 2.8
             }
@@ -1179,7 +1405,7 @@ impl Menu {
         }
     }
     fn refresh_saves(&mut self, store: &Store) {
-        for (index, slot) in Slot::ALL.into_iter().enumerate() {
+        for (index, slot) in Slot::page(self.save_page).into_iter().enumerate() {
             let loaded = store.read(slot);
             self.save_usable[index] = loaded.is_ok();
             self.save_previews[index] = loaded
@@ -1277,35 +1503,95 @@ impl Menu {
         }
     }
     fn draw_mirror(&mut self) {
-        let eye = vec3(125., 0., 38.);
-        set_camera(&Camera3D {
-            position: eye,
-            target: vec3(0., 0., 33.),
-            up: Vec3::Z,
-            fovy: 40f32.to_radians(),
-            z_near: 1.,
-            render_target: Some(self.mirror_target.clone()),
-            aspect: Some(384. / 480.),
-            ..Default::default()
+        // alice.exe UIAlice3D::Draw (0x4c66e0) and UIWidget3D (0x4c5d30, 0x4c6050), with the
+        // values the controls menu gives the widget (0x4d2f30): models/alice.tik, zoom 0.5.
+        // The view is the whole 640x480 screen from the origin along +X, fov_x = fov_y = 30;
+        // the mirror art covers all of it but the glass, so only that rect is rendered here.
+        // Model bounds (R_ModelBounds -> TIKI bounds, 0x434bf0): the union of every frame of
+        // every animation alice.tik lists (TIKI_FillTIKIStructureSkel 0x43a780), scale 1.
+        const MINS: Vec3 = vec3(-94.34277, -38.6225, -82.21741);
+        const MAXS: Vec3 = vec3(65.87952, 49.78024, 102.32086);
+        const ZOOM: f32 = 0.5;
+        const FOV: f32 = 30.;
+        let size = MAXS - MINS;
+        // distance = 0.5 * zoom * largest extent / 0.268 (tan 15, as the original rounds it)
+        let distance = 0.5 * ZOOM * size.max_element() / 0.268;
+        let centre = vec3(distance, (MINS.y + MAXS.y) * 0.5, -(MINS.z + MAXS.z) * 0.5);
+        // Then the widget's fixed offset (0, -29, -43), and yaw 180 to face the view.
+        let origin = centre + vec3(0., -29., -43.);
+        let glass = Rect::new(356., 105., 231., 289.);
+        set_camera(&MirrorView {
+            matrix: glass_projection(glass, FOV)
+                * Mat4::look_at_rh(Vec3::ZERO, Vec3::X, Vec3::Z),
+            target: self.mirror_target.clone(),
         });
         clear_background(Color::new(0., 0., 0., 0.));
         self.material
-            .atmosphere(&crate::environment::Atmosphere::default(), eye);
+            .atmosphere(&crate::environment::Atmosphere::default(), Vec3::ZERO);
+        // Two lights, both colour (0.972, 0.972, 0.824): a steady one behind her whose
+        // intensity pulses 1000 +- 300 at 0.5 Hz, and the lightning flash in front.
+        let time = get_time() as f32;
+        let color = vec3(0.972, 0.972, 0.824);
+        let light = |position, radius| crate::lighting::Light {
+            position,
+            color,
+            radius,
+            only_models: false,
+            additive: false,
+            flare: false,
+        };
+        let mut lights = vec![light(
+            centre + vec3(250., -300., -200.),
+            1000. + 300. * (time * std::f32::consts::PI).sin(),
+        )];
+        if self.lightning > 0. {
+            lights.push(light(centre + vec3(-250., 300., -200.), self.lightning));
+        }
+        crate::lighting::fixture_lights(lights);
+        // Bip01 Head follows the pointer: pitch 45 * (y / height - 0.5) and
+        // yaw 45 * (x / width - 0.8) degrees, over the whole screen.
+        let pointer = Canvas::new(screen_width(), screen_height())
+            .pointer(Vec2::from(mouse_position()))
+            / vec2(640., 480.);
+        self.mirror.watch(crate::facial::Watch::fixed(
+            (45. * (pointer.x - 0.8)).to_radians(),
+            (45. * (pointer.y - 0.5)).to_radians(),
+        ));
         self.material.bind();
-        self.mirror.draw_filtered(
-            "idle_stand_rocktoes",
-            get_time() as f32,
-            true,
-            crate::skeletal::Transform {
-                translation: Vec3::ZERO,
-                rotation: Quat::from_rotation_z(-0.2),
-            },
-            1.,
-            false,
-            &["material15", "material16", "material17"],
-        );
+        crate::lighting::without_grid(|| {
+            self.mirror.draw_filtered(
+                "idle_stand_rocktoes",
+                time,
+                true,
+                crate::skeletal::Transform {
+                    translation: origin,
+                    rotation: Quat::from_rotation_z(std::f32::consts::PI),
+                },
+                1.,
+                false,
+                &["material15", "material16", "material17"],
+            );
+        });
         gl_use_default_material();
+        crate::lighting::fixture_lights(vec![]);
         set_default_camera();
+    }
+    /// Fills the pillarbox of a widescreen menu with the border art, scaled to the screen height
+    /// (the art is 320x720 and its inner edge meets the 4:3 menu area, as VorpalFix draws it).
+    fn draw_border(&self, canvas: Canvas) {
+        let Some(border) = &self.border else { return };
+        let pillar = canvas.rect(Rect::new(0., 0., 0., 0.)).x;
+        if pillar < 1. {
+            return;
+        }
+        let width = border.width() * screen_height() / 720.;
+        let params = |flip_x| DrawTextureParams {
+            dest_size: Some(vec2(width, screen_height())),
+            flip_x,
+            ..Default::default()
+        };
+        draw_texture_ex(border, pillar - width, 0., WHITE, params(false));
+        draw_texture_ex(border, screen_width() - pillar, 0., WHITE, params(true));
     }
     fn draw(&mut self, page: Page, buttons: &[Button]) {
         self.draw_into(page, buttons, None);
@@ -1323,6 +1609,7 @@ impl Menu {
             });
         }
         clear_background(BLACK);
+        self.draw_border(canvas);
         if page.layout() == "loadsave" {
             self.draw_save_underlay(canvas, get_time());
         }
@@ -1374,15 +1661,27 @@ impl Menu {
                         .windows(2).find(|p| p[0] == "shader").map(|p| p[1].trim_end_matches("\\n").to_owned()))
             } else { None };
             let art = hovered_title.as_deref().unwrap_or_else(|| widget.art());
-            let alpha = if art.contains("/glow")
-                || art.contains("wick")
-                || page == Page::Main && main_background_glow(art)
-            {
-                0.15 + (get_time() as f32 * 3.).sin().abs() * 0.15
+            let time = get_time() as f32;
+            let alpha = if art.contains("wick") {
+                // alphaGen wave sin .7 .35 0 .2
+                (0.7 + 0.35 * (time * 0.2 * std::f32::consts::TAU).sin()).clamp(0., 1.)
+            } else if art.contains("/glow") || page == Page::Main && main_background_glow(art) {
+                // alphaGen wave noise 0 1 0 3: the window light flickers like lightning.
+                menu_noise(time * 3.).clamp(0., 1.)
             } else {
                 1.
             };
-            self.art(canvas, art, widget.rect, alpha);
+            if let Some(layers) = self.stages.get(&art.to_ascii_lowercase()) {
+                // Every stage of the original shader, each with its own alphaGen wave (noise = lightning).
+                for (image, wave) in layers {
+                    let a = wave.as_ref().map_or(1., |w| w.sample(time).clamp(0., 1.));
+                    self.art(canvas, image, widget.rect, a);
+                }
+            } else if page == Page::Main && art.eq_ignore_ascii_case("ui/main/smoke") {
+                self.scrolling_art(canvas, art, widget.rect, 0.1 * time);
+            } else {
+                self.art(canvas, art, widget.rect, alpha);
+            }
             if !widget.value("title").is_empty()
                 && !(page.layout() == "loadsave" && ["MapName", "DateTime", "PageNum"].contains(&widget.value("name"))) {
                 self.draw_lettering(canvas, widget, widget.value("title"), false);
@@ -1395,7 +1694,7 @@ impl Menu {
         }
         if matches!(
             page,
-            Page::ConfirmNew(_) | Page::ConfirmLoad(_) | Page::ConfirmSave(_)
+            Page::ConfirmNew(_) | Page::ConfirmLoad(_) | Page::ConfirmSave(_) | Page::ConfirmDelete(_)
         ) {
             let r = canvas.rect(Rect::new(100., 165., 440., 153.));
             self.ui.panel(r);
@@ -1403,6 +1702,7 @@ impl Menu {
                 Page::ConfirmNew(d) => format!("Start a new {} game?", d.name()),
                 Page::ConfirmLoad(_) => "Replace this session with the saved game?".into(),
                 Page::ConfirmSave(s) => format!("Replace {} with this game?", s.title()),
+                Page::ConfirmDelete(s) => format!("Delete {}?", s.title()),
                 _ => unreachable!(),
             };
             self.ui.font.draw(
@@ -1416,6 +1716,8 @@ impl Menu {
                 canvas,
                 if matches!(page, Page::ConfirmNew(_)) {
                     "Your current game will be saved automatically."
+                } else if matches!(page, Page::ConfirmDelete(_)) {
+                    "The save cannot be recovered. Choose No to return."
                 } else {
                     "Choose No to return."
                 },
@@ -1490,9 +1792,10 @@ impl Menu {
                         cell.rect = Rect::new(r.x, r.y, r.w-key_width, r.h);
                         self.draw_lettering(canvas, &cell, &b.text, selected);
                         cell.rect = Rect::new(r.right()-key_width, r.y, key_width, r.h);
-                        self.draw_lettering(canvas, &cell, if self.controls_pad {
-                            &self.draft.pad_bindings[row]
-                        } else {&self.draft.bindings[row]}, selected);
+                        let shown = if self.controls_pad {
+                            (self.draft.pad_bindings[row]).to_string()
+                        } else { self.draft.bindings[row].clone() };
+                        self.draw_lettering(canvas, &cell, &shown, selected);
                     } else if page != Page::Video {
                         let width = if self.toggle(page, row).is_some() {
                             r.w - 38.
@@ -1546,16 +1849,16 @@ impl Menu {
         if page.settings() {
             self.ui.font.draw(
                 canvas,
-                if self.binding.is_some() {
+                &if self.binding.is_some() {
                     if self.controls_pad {
-                        "Press a button   Start / Esc cancel   Delete clear"
+                        ("Press a button   Start / Esc cancel   Delete clear").to_string()
                     } else {
-                        "Press a key, mouse button or wheel   Esc cancels"
+                        "Press a key, mouse button or wheel   Esc cancels".to_owned()
                     }
                 } else if self.using_pad {
-                    "D-pad / stick: browse   A: select   B: back"
+                    ("D-pad / stick: browse   A: select   B: back").to_string()
                 } else {
-                    "Arrows adjust   Enter select   Esc cancel"
+                    "Arrows adjust   Enter select   Esc cancel".to_owned()
                 },
                 Rect::new(80., 442., 478., 24.),
                 19.,
@@ -1579,12 +1882,12 @@ impl Menu {
         if page == Page::Main && !buttons.is_empty() {
             self.ui.font.draw(
                 canvas,
-                if self.frontend || self.post_game {
-                    "Tab: chapters"
+                &if self.frontend || self.post_game {
+                    "Tab: chapters".to_owned()
                 } else if self.using_pad {
-                    "Tab: chapters   Start / B: back to game"
+                    ("Tab: chapters   Start / B: back to game").to_string()
                 } else {
-                    "Tab: chapters   Esc: back to game"
+                    "Tab: chapters   Esc: back to game".to_owned()
                 },
                 Rect::new(285., 451., 345., 25.),
                 18.,
@@ -1610,6 +1913,51 @@ impl Menu {
         }
     }
     /// The world loop does not advance while this modal loop is running.
+    /// The original console title screen: art covering the window and a "Press START" prompt.
+    /// Returns false when the player quit. Does nothing without the art.
+    fn draw_title(title: &Texture2D) {
+        let (w, h) = (screen_width(), screen_height());
+        clear_background(BLACK);
+        let scale = (w / 1280.).max(h / 720.);
+        let size = vec2(1280., 720.) * scale;
+        draw_texture_ex(title, (w - size.x) * 0.5, (h - size.y) * 0.5, WHITE,
+            DrawTextureParams { dest_size: Some(size), ..Default::default() });
+    }
+    /// First launch frame: the American McGee's Alice title art, not the main-menu backdrop.
+    pub fn launch_backdrop(&mut self) {
+        match &self.title {
+            Some(title) => Self::draw_title(title),
+            None => self.backdrop(),
+        }
+    }
+    pub async fn title_screen(&mut self, prefs: &Preferences, audio: &mut audio::Audio, input: &mut crate::input::Input) -> bool {
+        let Some(title) = self.title.clone() else { return true };
+        show_mouse(false);
+        let started = get_time();
+        loop {
+            if is_quit_requested() {
+                return false;
+            }
+            let focused = crate::look::window_focused();
+            input.update(prefs, focused);
+            audio.update(0., Vec3::ZERO, 0., true, true);
+            let (w, h) = (screen_width(), screen_height());
+            Self::draw_title(&title);
+            let canvas = Canvas::new(w, h);
+            let pulse = 0.75 + 0.25 * ((get_time() * 2.).sin() as f32);
+            self.ui.font.draw(canvas, &(if input.using_pad { "Press Start" } else { "Press Enter" }).to_string(),
+                Rect::new(160., 365., 320., 50.), 36., Color::new(1., 1., 1., pulse));
+            let pressed = focused && get_time() - started > 0.3 && (is_key_pressed(KeyCode::Enter)
+                || is_key_pressed(KeyCode::Space) || is_key_pressed(KeyCode::KpEnter)
+                || is_mouse_button_pressed(MouseButton::Left)
+                || input.pad_pressed("Start") || input.pad_pressed("A"));
+            next_frame().await;
+            if pressed {
+                input.suppress();
+                return true;
+            }
+        }
+    }
     pub async fn run(
         &mut self,
         prefs: &mut Preferences,
@@ -1628,10 +1976,25 @@ impl Menu {
             input.update(prefs, focused);
             self.using_pad = input.using_pad;
             self.save_film.update_audio(audio.settings, focused);
+            self.ui_playing.retain(|s| !s.empty());
             let previous_selected = self.selected;
             let buttons = self.buttons(page);
             self.selected = self.selected.min(buttons.len().saturating_sub(1));
             audio.update(0., listener, yaw, true, true);
+            if page.layout() == "controls" {
+                // The original's Alice widget flashes a light from noise and plays one of three
+                // thunder cracks when it peaks, at most every five seconds.
+                self.lightning = 4000. * menu_noise(get_time() as f32 * 3.);
+                if self.lightning > 2000. && self.thunder_wait < 0.001 {
+                    let path = format!("sound/ui/thunder_{}.wav", self.thunder_index + 1);
+                    self.ui_cue(audio, &path);
+                    self.thunder_wait = 5.;
+                    self.thunder_index = (self.thunder_index + 1) % 3;
+                }
+                self.thunder_wait -= get_frame_time();
+            } else {
+                self.lightning = 0.;
+            }
             let canvas = Canvas::new(screen_width(), screen_height());
             let mouse = Vec2::from(mouse_position());
             let hit = buttons
@@ -1726,6 +2089,14 @@ impl Menu {
                             || mouse_wheel().1 < 0.)
                     {
                         Some(Click::ControlsPage(1))
+                    } else if page == Page::LoadSave
+                        && (input.pad_pressed("LB") || is_key_pressed(KeyCode::PageUp))
+                    {
+                        Some(Click::SavePage(-1))
+                    } else if page == Page::LoadSave
+                        && (input.pad_pressed("RB") || is_key_pressed(KeyCode::PageDown))
+                    {
+                        Some(Click::SavePage(1))
                     } else {
                         None
                     };
@@ -1737,8 +2108,25 @@ impl Menu {
                     }
                     if page == Page::LoadSave && self.selected != previous_selected {
                         self.save_film.sound(audio, 1);
+                    } else if page != Page::LoadSave && self.selected != previous_selected {
+                        self.ui_sounds += 1;
+                        let own = &buttons[self.selected].hover_sound;
+                        if own.is_empty() {
+                            self.ui_cue(audio, &format!("sound/ui/hover_{}.wav", 1 + self.ui_sounds % 5));
+                        } else {
+                            { let own = own.clone(); self.ui_cue(audio, &own); }
+                        }
                     }
                     if let Some(click) = click {
+                        if page.layout() != "loadsave" {
+                            self.ui_sounds += 1;
+                            let own = &buttons[self.selected].click_sound;
+                            if own.is_empty() {
+                                self.ui_cue(audio, &format!("sound/ui/click_{}.wav", 1 + self.ui_sounds % 4));
+                            } else {
+                                { let own = own.clone(); self.ui_cue(audio, &own); }
+                            }
+                        }
                         if page.layout() == "loadsave" && !matches!(click, Click::Slot(_)) {
                             self.save_film.sound(audio, 2);
                         }
@@ -1796,9 +2184,35 @@ impl Menu {
                                 self.save_film.sound(audio, 0);
                                 self.message.clear();
                             }
+                            Click::SavePage(delta) => {
+                                self.save_page = (self.save_page as i32 + delta).rem_euclid(crate::save::SAVE_PAGES as i32) as usize;
+                                self.save_selected = 0;
+                                self.selected = 0;
+                                self.refresh_saves(store);
+                                self.save_film.open(0, get_time());
+                                self.message.clear();
+                            }
+                            Click::DeleteSelection => {
+                                let slot = Slot::page(self.save_page)[self.save_selected];
+                                if store.exists(slot) {
+                                    self.open(Page::ConfirmDelete(slot), prefs, audio.settings);
+                                } else {
+                                    self.message = "This slot is empty.".into();
+                                }
+                            }
+                            Click::Delete(slot) => {
+                                match store.delete(slot) {
+                                    Ok(()) => {
+                                        self.refresh_saves(store);
+                                        self.open(Page::LoadSave, prefs, audio.settings);
+                                        self.message = format!("Deleted {}", slot.title());
+                                    }
+                                    Err(e) => self.message = format!("Could not delete: {e}"),
+                                }
+                            }
                             Click::LoadSelection => {
                                 if self.save_usable[self.save_selected] {
-                                    let slot = Slot::ALL[self.save_selected];
+                                    let slot = Slot::page(self.save_page)[self.save_selected];
                                     if self.frontend {
                                         action = Some(Action::Load(slot));
                                     } else {
@@ -1817,7 +2231,7 @@ impl Menu {
                                             .into();
                                     continue;
                                 }
-                                let slot = Slot::ALL[self.save_selected];
+                                let slot = Slot::page(self.save_page)[self.save_selected];
                                 if slot == Slot::Auto {
                                     self.message = "Choose a manual slot or the quick save.".into();
                                 } else if store.exists(slot) {
@@ -1893,6 +2307,19 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mirror_view_is_the_original_full_screen_frustum_cut_to_the_glass() {
+        let glass = Rect::new(356., 105., 231., 289.);
+        let m = glass_projection(glass, 30.) * Mat4::look_at_rh(Vec3::ZERO, Vec3::X, Vec3::Z);
+        // A point at 640x480 screen position (sx, sy) of the original's fov 30/30 view.
+        let tan = 15f32.to_radians().tan();
+        let at = |sx: f32, sy: f32| vec3(100., -(sx - 320.) / 320. * tan * 100., -(sy - 240.) / 240. * tan * 100.);
+        for (sx, sy, u, v) in [(356., 105., -1., 1.), (587., 394., 1., -1.), (471.5, 249.5, 0., 0.)] {
+            let clip = m * at(sx, sy).extend(1.);
+            let ndc = clip.truncate() / clip.w;
+            assert!((ndc.x - u).abs() < 1e-4 && (ndc.y - v).abs() < 1e-4, "{sx},{sy}: {ndc}");
+        }
+    }
     #[test]
     #[ignore = "Requires local game data and a native graphics window"]
     fn settings_render_with_local_data() {

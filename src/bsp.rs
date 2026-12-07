@@ -45,6 +45,97 @@ pub struct Model {
     pub surfaces: std::ops::Range<usize>,
     pub brushes: std::ops::Range<usize>,
 }
+/// The FAKK lightgrid (lump 16): 8-byte cells of ambient rgb, directed rgb, then two angle bytes.
+/// Sampling follows alice.exe FUN_004a6180.
+#[derive(Clone, Debug, Default)]
+pub struct LightGrid {
+    pub origin: Vec3,
+    pub size: Vec3,
+    pub counts: [usize; 3],
+    pub cells: Vec<u8>,
+}
+/// Ambient and directed colours (0..255) and the unit direction the directed light arrives from.
+#[derive(Clone, Copy, Debug)]
+pub struct GridLight {
+    pub ambient: Vec3,
+    pub directed: Vec3,
+    pub direction: Vec3,
+}
+impl LightGrid {
+    fn parse(data: &[u8], min: Vec3, max: Vec3) -> Self {
+        let size = vec3(192., 192., 320.);
+        let origin = (min / size).ceil() * size;
+        let top = (max / size).floor() * size;
+        let counts = [0, 1, 2].map(|i| ((top[i] - origin[i]) / size[i] + 1.).max(0.) as usize);
+        let wanted = counts[0] * counts[1] * counts[2] * 8;
+        if wanted == 0 || data.len() < wanted {
+            return Self::default();
+        }
+        Self { origin, size, counts, cells: data[..wanted].to_vec() }
+    }
+    pub fn sample(&self, point: Vec3) -> Option<GridLight> {
+        if self.cells.is_empty() {
+            return None;
+        }
+        let mut base = [0usize; 3];
+        let mut frac = [0f32; 3];
+        for i in 0..3 {
+            let f = (point[i] - self.origin[i]) / self.size[i];
+            let cell = f.floor();
+            frac[i] = f - cell;
+            base[i] = if cell < 0. { 0 } else { (cell as usize).min(self.counts[i] - 1) };
+        }
+        let (mut ambient, mut directed, mut direction, mut total) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, 0.);
+        for corner in 0..8 {
+            let mut weight = 1.;
+            let mut at = base;
+            for i in 0..3 {
+                if corner >> i & 1 == 1 {
+                    weight *= frac[i];
+                    at[i] = (at[i] + 1).min(self.counts[i] - 1);
+                } else {
+                    weight *= 1. - frac[i];
+                }
+            }
+            let o = ((at[2] * self.counts[1] + at[1]) * self.counts[0] + at[0]) * 8;
+            let c = &self.cells[o..o + 8];
+            if c[0] as u32 + c[1] as u32 + c[2] as u32 == 0 {
+                continue;
+            }
+            total += weight;
+            ambient += vec3(c[0] as f32, c[1] as f32, c[2] as f32) * weight;
+            directed += vec3(c[3] as f32, c[4] as f32, c[5] as f32) * weight;
+            let (lng, lat) = (c[6] as f32 * std::f32::consts::TAU / 256., c[7] as f32 * std::f32::consts::TAU / 256.);
+            direction += vec3(lat.cos() * lng.sin(), lat.sin() * lng.sin(), lng.cos()) * weight;
+        }
+        if total <= 0. {
+            return Some(GridLight { ambient: Vec3::ZERO, directed: Vec3::ZERO, direction: Vec3::Z });
+        }
+        if total < 0.99 {
+            ambient /= total;
+            directed /= total;
+        }
+        // r_ambientScale 0.5, r_directedScale 1 (alice.exe cvars read at 0x4a6180's tail).
+        Some(GridLight { ambient: ambient * 0.5, directed, direction: direction.try_normalize().unwrap_or(Vec3::Z) })
+    }
+}
+/// A static entity light (lump 17, 60-byte records; alice.exe FUN_004921d0). Only entities lit by the
+/// ambient-cube path read these (FUN_004a48d0).
+#[derive(Clone, Debug)]
+pub struct SphereLight {
+    pub origin: Vec3,
+    pub color: Vec3,
+    /// Signed: negative lights only reach entities flagged 0x8000000.
+    pub intensity: f32,
+    /// A solid-mask ray to the light must reach it.
+    pub trace: bool,
+    /// Non-zero selects the disc/plane light of FUN_004a43e0.
+    pub plane: bool,
+    pub normal: Vec3,
+    pub extent: f32,
+    /// Maximum intensity, 0 for none.
+    pub cap: f32,
+}
 #[derive(Debug)]
 pub struct Fog {
     pub shader: String,
@@ -56,6 +147,10 @@ pub struct Bsp {
     pub difficulty: crate::powerups::Difficulty,
     pub models: Vec<Model>,
     pub fogs: Vec<Fog>,
+    pub lightgrid: LightGrid,
+    pub spherelights: Vec<SphereLight>,
+    /// Lump 18: the spherelight indices of each leaf, in leaf order (FUN_00492330).
+    pub spherelight_lists: Vec<Vec<u32>>,
     pub shaders: Vec<Shader>,
     pub vertices: Vec<MapVertex>,
     pub indices: Vec<usize>,
@@ -65,6 +160,8 @@ pub struct Bsp {
     pub world_surfaces: std::ops::Range<usize>,
     pub planes: Vec<Plane>,
     pub side_planes: Vec<usize>,
+    /// Shader index of each brush side, parallel to `side_planes` (carries the side's surface flags).
+    pub side_shaders: Vec<usize>,
     pub brushes: Vec<MapBrush>,
     pub world_brushes: std::ops::Range<usize>,
     pub world_min: Vec3,
@@ -217,14 +314,17 @@ impl Bsp {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let side_planes = records(lumps[10], 8)?
+        let sides = records(lumps[10], 8)?
             .map(|s| {
                 let plane = count(s, 0)?;
                 ensure!(plane < planes.len(), "Invalid brush side plane");
-                ensure!(count(s, 4)? < shaders.len(), "Invalid brush side material");
-                Ok(plane)
+                let shader = count(s, 4)?;
+                ensure!(shader < shaders.len(), "Invalid brush side material");
+                Ok((plane, shader))
             })
             .collect::<Result<Vec<_>>>()?;
+        let side_planes = sides.iter().map(|s| s.0).collect::<Vec<_>>();
+        let side_shaders = sides.iter().map(|s| s.1).collect::<Vec<_>>();
         let brushes = records(lumps[11], 12)?
             .map(|s| {
                 let shader = count(s, 8)?;
@@ -281,11 +381,50 @@ impl Bsp {
             planes.len(),
             surfaces.len(),
         )?;
+        // Lump 17: 60-byte records (a size that is not a multiple, or more than 0x5fc lights, makes
+        // the native loader keep none).
+        let spherelights = if lumps[17].len() % 60 == 0 && lumps[17].len() / 60 <= 0x5fc {
+            lumps[17]
+                .chunks_exact(60)
+                .map(|r| {
+                    let f = |i: usize| f32::from_bits(u32::from_le_bytes(r[i * 4..i * 4 + 4].try_into().unwrap()));
+                    let int = |i: usize| i32::from_le_bytes(r[i * 4..i * 4 + 4].try_into().unwrap());
+                    SphereLight {
+                        origin: vec3(f(0), f(1), f(2)),
+                        color: vec3(f(3), f(4), f(5)),
+                        intensity: f(6),
+                        trace: int(8) != 0,
+                        plane: int(9) != 0,
+                        normal: vec3(f(10), f(11), f(12)),
+                        extent: f(13),
+                        cap: f(14),
+                    }
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        // Lump 18: -1 terminated index lists, one per leaf in order.
+        let mut spherelight_lists = Vec::new();
+        if lumps[18].len() % 4 == 0 && !spherelights.is_empty() {
+            let mut list = Vec::new();
+            for c in lumps[18].chunks_exact(4) {
+                let v = i32::from_le_bytes(c.try_into().unwrap());
+                if v == -1 {
+                    spherelight_lists.push(std::mem::take(&mut list));
+                } else if (v as usize) < spherelights.len() {
+                    list.push(v as u32);
+                }
+            }
+        }
         Ok(Self {
             visibility,
             difficulty: Default::default(),
             models,
             fogs,
+            lightgrid: LightGrid::parse(lumps[16], world_min, world_max),
+            spherelights,
+            spherelight_lists,
             shaders,
             vertices,
             indices,
@@ -295,6 +434,7 @@ impl Bsp {
             world_surfaces,
             planes,
             side_planes,
+            side_shaders,
             brushes,
             world_brushes,
             world_min,

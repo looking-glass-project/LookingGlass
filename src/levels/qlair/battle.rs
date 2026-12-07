@@ -722,6 +722,14 @@ impl Queen {
             if matches!(self.saved.attack, Attack::SlamLeft | Attack::SlamRight)
                 && self.saved.fired & 1 != 0
             {
+                if self.saved.fired & 16 == 0 && t >= capture + 0.1 {
+                    // The sphere's `left`/`right` clip plays tel_toss.wav on entry.
+                    self.saved.fired |= 16;
+                    f.spatial_sounds.push((
+                        "sound/character/queen/tel_toss.wav",
+                        self.saved.attack_target + Vec3::Z * 32.,
+                    ));
+                }
                 if before < capture + 0.5 && t >= capture + 0.5 {
                     let right = self.queen1_pose().rotation * Vec3::Y;
                     let dir = if self.saved.attack == Attack::SlamLeft {

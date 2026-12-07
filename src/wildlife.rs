@@ -8,6 +8,20 @@ use crate::{
 use anyhow::{ensure, Result};
 use macroquad::prelude::*;
 pub const DT: f32 = 1. / 120.;
+/// fgamex86 PhantasmAttack mode 3 (Begin 0x1003d690, Evaluate 0x10044720).
+const CHAIN_TAGS: [&str; 2] = ["tag_head1", "tag_head3"];
+/// Chain tips advance at `frametime * 1200` toward Alice's origin + crandom 32.
+const CHAIN_SPEED: f32 = 1200.;
+/// PhantasmAttack mode 1 drains 0.5 will per 20 Hz server frame.
+const DRAIN_PER_SECOND: f32 = 10.;
+/// One Phantasmagoria ice chain (`textures/special/icechain`), simulation-owned.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Chain {
+    pub from: Vec3,
+    pub tip: Vec3,
+    pub(crate) target: Vec3,
+    pub(crate) done: bool,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     Phantom,
@@ -207,6 +221,18 @@ pub struct Creature {
     last_seen: Option<Vec3>,
     #[serde(default)]
     memory: f32,
+    /// Seconds since the last 20 Hz actor think (spider state transitions).
+    #[serde(default)]
+    think: f32,
+    #[serde(default)]
+    pub chains: Vec<Chain>,
+    /// CHARGE_ENEMY time left after a chain encased the enemy (ENEMY_STUNNED).
+    #[serde(default)]
+    stunned: f32,
+    /// World hits of this creature's ice chains not yet drawn: (point, surface normal).
+    /// Native PhantasmAttack mode 3 (0x10044720) spawns a `boojum_impact_decal` decal there.
+    #[serde(skip)]
+    pub landings: Vec<(Vec3, Vec3)>,
 }
 impl Creature {
     pub fn new(kind: Kind, feet: Vec3, yaw: f32, scale: f32, seed: usize) -> Self {
@@ -241,6 +267,10 @@ impl Creature {
             detour: Default::default(),
             last_seen: None,
             memory: 0.,
+            think: 0.,
+            chains: Vec::new(),
+            stunned: 0.,
+            landings: Vec::new(),
         }
     }
     pub fn target(&self, id: usize) -> Target {
@@ -412,9 +442,14 @@ impl Creature {
         self.contacts = 0;
         self.cues = 0;
         self.beam = None;
+        self.chains.clear();
         if !matches!(phase, Phase::WebStart | Phase::Web) {
             self.web = None;
         }
+    }
+    /// Native CHANCE: `(rand & 0x7fff) / 32768 < p`.
+    fn chance(&mut self, p: f32) -> bool {
+        (self.random() & 0x7fff) as f32 / 32768. < p
     }
     fn random(&mut self) -> usize {
         self.random = self.random.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -468,6 +503,12 @@ impl Creature {
         let speed = if self.kind.spider() { 450. } else { 550. };
         self.velocity =
             delta.with_z(0.).normalize_or_zero() * speed + Vec3::Z * if wall { 80. } else { 280. };
+        if self.kind.spider() && !wall {
+            // JumpAttack "450": a ballistic arc (gravity 800) that lands on the enemy.
+            let h = delta.truncate().length().max(1.);
+            let t = h / speed;
+            self.velocity.z = (delta.z / t + 0.5 * 800. * t).clamp(100., 700.);
+        }
         self.airborne = 0.;
         self.set(if wall { Phase::WallJump } else { Phase::Leap });
     }
@@ -506,6 +547,7 @@ impl Creature {
         height: f32,
         damage: f32,
         once: bool,
+        poison: bool,
         out: &mut Feedback,
     ) {
         let start = self.target(0).center;
@@ -523,7 +565,11 @@ impl Creature {
             let bit = if id == crate::dice::SUMMON { 2 } else { 1 };
             if !once || self.contacts & bit == 0 {
                 self.contacts |= bit;
-                out.strike(id, damage, forward * 35., DamageKind::Other);
+                if poison {
+                    out.strike_poison(id, damage, forward * 35.);
+                } else {
+                    out.strike(id, damage, forward * 35., DamageKind::Other);
+                }
             }
         }
     }
@@ -581,22 +627,31 @@ impl Creature {
             if notarget { self.memory = 0.; self.detour.clear(); }
             if !visible && self.memory > 0. { delta = self.last_seen.unwrap_or(aim) - b.center; }
         }
-        let pursuing = visible || (self.kind.spider() && self.memory > 0.);
+        if self.kind == Kind::Phantom {
+            // Actors keep hunting an enemy they lost for max_inactive_time (30 s), flying
+            // straight at it (GetCloseToEnemy), not at the last sighting.
+            if visible { self.memory = crate::combat::MAX_INACTIVE_TIME; }
+            else if notarget { self.memory = 0.; }
+            else { self.memory = (self.memory - DT).max(0.); }
+        }
+        let pursuing = visible || ((self.kind.spider() || self.kind == Kind::Phantom) && self.memory > 0.);
         if self.kind.rock() {
             self.rock_step(world, delta, visible, data);
             return;
         }
         if pursuing
-            && matches!(
+            && (matches!(
                 self.phase,
                 Phase::Idle | Phase::Wake | Phase::Walk | Phase::Run | Phase::Windup
-            )
+            ) || (self.kind.spider() && matches!(self.phase, Phase::Melee | Phase::Ranged)))
         {
             let angle = (delta.y.atan2(delta.x) - self.yaw + std::f32::consts::PI)
                 .rem_euclid(std::f32::consts::TAU)
                 - std::f32::consts::PI;
+            // c_spider.tik `turnspeed 9`: 9 degrees per 20 Hz think (180 deg/s) for spiders.
+            let rate = if self.kind.spider() { std::f32::consts::PI } else { 2.5 };
             self.yaw =
-                (self.yaw + angle.clamp(-2.5 * DT, 2.5 * DT)).rem_euclid(std::f32::consts::TAU);
+                (self.yaw + angle.clamp(-rate * DT, rate * DT)).rem_euclid(std::f32::consts::TAU);
         }
         let facing = delta.truncate().length_squared() < 1.
             || vec2(self.yaw.cos(), self.yaw.sin()).dot(delta.truncate().normalize_or_zero()) > 0.8;
@@ -633,14 +688,97 @@ impl Creature {
                     }
                     return;
                 }
-                if visible && facing && self.cooldown == 0. {
-                    if self.kind == Kind::Phantom
-                        && (distance < 110. || self.time >= duration.min(0.45))
-                    {
-                        self.variant = usize::from(distance >= 110.);
+                if self.kind == Kind::Phantom && self.phase == Phase::Run {
+                    self.stunned = (self.stunned - DT).max(0.);
+                    if visible && distance <= 110. {
+                        self.stunned = 0.;
+                        self.variant = 0;
                         self.set(Phase::Windup);
                         return;
                     }
+                    if self.stunned == 0. {
+                        self.set(Phase::Walk);
+                        return;
+                    }
+                } else if self.kind == Kind::Phantom {
+                    // c_phantasm.st APPROACH: mana drain at 110 (50%/think), ice chain after the
+                    // fly loop when beyond 150 (50%); no facing or cooldown gate.
+                    if visible && distance < 110. && self.random() % 2 == 0 {
+                        self.variant = 0;
+                        self.set(Phase::Windup);
+                        return;
+                    }
+                    if visible && distance > 150. && self.time >= duration && self.random() % 2 == 0 {
+                        self.variant = 1;
+                        self.set(Phase::Windup);
+                        return;
+                    }
+                } else if self.kind.spider() {
+                    // c_spider.st APPROACH / CHARGE, evaluated on the 20 Hz think in script order.
+                    // ANIM_DONE is sticky (the walk/run clip has played once); CHANCE rolls per think.
+                    self.think += DT;
+                    if self.think >= 0.05 {
+                        self.think -= 0.05;
+                        let done = self.time >= duration;
+                        let can_jump = world.sweep(b.center, aim, b.half).fraction >= 1.;
+                        let ceiling = |me: &Self| {
+                            let top = b.center + Vec3::Z * 400.;
+                            let hit = world.sweep(b.center, top, Vec3::splat(1.));
+                            let _ = me;
+                            (!hit.start_solid && hit.fraction < 1. && hit.fraction > 0.15)
+                                .then(|| b.center.lerp(top, hit.fraction))
+                        };
+                        if self.phase == Phase::Walk {
+                            if done && distance >= 350. {
+                                self.set(Phase::Run);
+                                return;
+                            }
+                            if visible && distance < 110. && self.chance(0.333) {
+                                self.variant = 0;
+                                self.set(Phase::Melee);
+                                return;
+                            }
+                            if done && visible && distance < 275. && self.chance(0.3) {
+                                self.set(Phase::Ranged);
+                                return;
+                            }
+                            if done && visible && distance >= 200. && self.chance(0.3) {
+                                self.leap(delta, false);
+                                return;
+                            }
+                            if done && visible && distance >= 300. && self.chance(0.4) {
+                                if let Some(point) = ceiling(self) {
+                                    self.web = Some(point);
+                                    self.set(Phase::WebStart);
+                                    return;
+                                }
+                            }
+                            if done && visible && !can_jump {
+                                if let Some(point) = ceiling(self) {
+                                    self.web = Some(point);
+                                    self.set(Phase::WebStart);
+                                    return;
+                                }
+                            }
+                        } else {
+                            if done && visible && self.chance(0.5) {
+                                self.leap(delta, false);
+                                return;
+                            }
+                            if done && visible && !can_jump {
+                                if let Some(point) = ceiling(self) {
+                                    self.web = Some(point);
+                                    self.set(Phase::WebStart);
+                                    return;
+                                }
+                            }
+                            if distance < 275. {
+                                self.set(Phase::Walk);
+                                return;
+                            }
+                        }
+                    }
+                } else if visible && facing && self.cooldown == 0. {
                     if self.kind != Kind::Phantom {
                         if distance < if self.kind.spider() { 110. } else { 130. } * self.scale {
                             self.variant = self.random() % 3;
@@ -675,7 +813,7 @@ impl Creature {
                     }
                 }
                 let run = distance > 500.;
-                if self.kind != Kind::Phantom && run != (self.phase == Phase::Run) {
+                if self.kind != Kind::Phantom && !self.kind.spider() && run != (self.phase == Phase::Run) {
                     self.set(if run { Phase::Run } else { Phase::Walk });
                 }
                 let motion = if self.kind == Kind::Phantom {
@@ -715,12 +853,13 @@ impl Creature {
             }
             Phase::Melee => {
                 if self.kind == Kind::Phantom {
-                    if self.cues == 0 && self.time >= duration * 0.5 {
-                        self.cues = 1;
-                        if visible && distance <= 125. {
-                            out.drain_will(victim, 10.);
-                            self.beam = Some(aim);
-                        }
+                    // ATTACK_PART2_MANADRAIN: drains for all of attack_2, aimed from tag_head4.
+                    // Cover breaks the drain (the port's line-of-sight rule for every cue).
+                    if visible {
+                        out.drain_will(victim, DRAIN_PER_SECOND * DT);
+                        self.beam = Some(aim);
+                    } else {
+                        self.beam = None;
                     }
                 } else {
                     let (cue, damage) = if self.kind.spider() {
@@ -746,6 +885,7 @@ impl Creature {
                             if self.kind.spider() { 2. } else { 32. },
                             damage,
                             true,
+                            self.kind.spider(),
                             out,
                         );
                     }
@@ -769,21 +909,11 @@ impl Creature {
                     for (i, cue) in cues.iter().enumerate() {
                         if self.cues & (1 << i) == 0 && self.time >= *cue as f32 * frame {
                             self.cues |= 1 << i;
-                            self.strike(world, eye, 270., 8., 4., 10., true, out);
+                            self.strike(world, eye, 270., 8., 4., 10., true, false, out);
                         }
                     }
                 } else if self.kind == Kind::Phantom {
-                    if visible && self.time <= duration.min(0.75) {
-                        self.beam = Some(aim);
-                        out.strike(
-                            victim,
-                            0.,
-                            -delta.normalize_or_zero() * 160. * DT,
-                            DamageKind::Other,
-                        );
-                    } else {
-                        self.beam = None;
-                    }
+                    self.ice_chains(world, eye, aim, data, out);
                 } else if self.time >= frame && self.time < frame + 0.5 && visible {
                     let from = self.feet
                         + Quat::from_rotation_z(self.yaw)
@@ -852,20 +982,84 @@ impl Creature {
             }
             Phase::Land => {
                 if self.kind.spider() {
-                    self.strike(world, eye, 110., 4., 2., 10., true, out);
+                    self.strike(world, eye, 110., 4., 2., 10., true, true, out);
                 } else if self.cues == 0 && self.time >= 2. * frame {
                     self.cues = 1;
-                    self.strike(world, eye, 130., 24., 32., 20., true, out);
+                    self.strike(world, eye, 130., 24., 32., 20., true, false, out);
                 }
                 if self.time >= duration {
                     self.set(Phase::Recover);
                 }
             }
             Phase::Recover if self.time >= duration => {
-                self.set(Phase::Walk);
-                self.cooldown = 0.8;
+                if self.kind == Kind::Phantom && self.stunned > 0. {
+                    // CHARGE_ENEMY: fly_fast for 3-5 s, then mana drain within 110.
+                    self.set(Phase::Run);
+                } else {
+                    self.set(Phase::Walk);
+                    self.cooldown = 0.8;
+                }
             }
             _ => {}
+        }
+    }
+    fn ice_chains(
+        &mut self,
+        world: &World,
+        eye: Vec3,
+        aim: Vec3,
+        data: &impl Rig,
+        out: &mut Feedback,
+    ) {
+        let rotation = Quat::from_rotation_z(self.yaw);
+        let froms = CHAIN_TAGS.map(|name| {
+            self.feet + rotation * data.tag(self.clip(), self.time, name).translation * self.scale
+        });
+        if self.chains.is_empty() {
+            for from in froms {
+                let mut crandom = || (self.random() % 2001) as f32 / 1000. - 1.;
+                let jitter = vec3(crandom() * 32., crandom() * 32., 0.);
+                self.chains.push(Chain { from, tip: from, target: aim + jitter, done: false });
+            }
+        }
+        let targets = self.opponents.bodies(eye);
+        let context = combat::Context { world, targets: &targets };
+        let mut frozen = false;
+        let mut landings = Vec::new();
+        for (chain, from) in self.chains.iter_mut().zip(froms) {
+            chain.from = from;
+            if chain.done {
+                continue;
+            }
+            let ahead = chain.target - chain.tip;
+            let step = CHAIN_SPEED * DT;
+            let next = if ahead.length() <= step {
+                chain.target
+            } else {
+                chain.tip + ahead.normalize() * step
+            };
+            let ray = world.sweep(from, next, Vec3::splat(0.5));
+            let mut reach = if ray.start_solid { 1. } else { ray.fraction };
+            if let Some((id, f)) = combat::contact(&context, from, next, 0.5) {
+                if f <= reach {
+                    reach = f;
+                    out.freeze(id);
+                    frozen = true;
+                    chain.done = true;
+                }
+            }
+            if reach < 1. {
+                // A trace that ends on the world (not an actor) leaves the native radius 24 decal.
+                if !chain.done && !ray.start_solid {
+                    landings.push((from.lerp(next, reach), ray.normal));
+                }
+                chain.done = true;
+            }
+            chain.tip = from.lerp(next, reach);
+        }
+        self.landings.extend(landings);
+        if frozen && self.stunned == 0. {
+            self.stunned = 3. + (self.random() % 2001) as f32 / 1000.;
         }
     }
     fn rock_step(&mut self, world: &World, delta: Vec3, visible: bool, data: &impl Rig) {
@@ -917,7 +1111,7 @@ impl Creature {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.detour.valid()
-                && self.memory.is_finite() && (0. ..=3.).contains(&self.memory)
+                && self.memory.is_finite() && (0. ..=crate::combat::MAX_INACTIVE_TIME).contains(&self.memory)
                 && self.last_seen.is_none_or(|p| p.is_finite() && p.abs().max_element() < 100_000.)
                 && self.feet.is_finite()
                 && self.yaw.is_finite()
@@ -933,7 +1127,10 @@ impl Creature {
                 && (0. ..=10.).contains(&self.airborne)
                 && self.contacts < 4
                 && self.recoil.valid()
-                && self.beam.is_none_or(|b| b.is_finite()),
+                && self.beam.is_none_or(|b| b.is_finite())
+                && self.chains.len() <= CHAIN_TAGS.len()
+                && self.chains.iter().all(|c| c.from.is_finite() && c.tip.is_finite() && c.target.is_finite())
+                && (0. ..=5.).contains(&self.stunned),
             "Invalid creature state"
         );
         ensure!(

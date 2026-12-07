@@ -296,7 +296,9 @@ pub async fn native(assets: &mut Assets, mode: &str) -> Result<()> {
         let eye = (0..32)
             .map(|i| {
                 let a = i as f32 * std::f32::consts::TAU / 32.;
-                target + vec3(a.cos() * radius, a.sin() * radius, 24.)
+                // Magma Men stand in lava pits: look down from above the surface.
+                let lift = if family == crate::magma::MODEL { 110. } else { 24. };
+                target + vec3(a.cos() * radius, a.sin() * radius, lift)
             })
             .find(|p| {
                 let t = scene.world.sweep(target, *p, Vec3::splat(2.));
@@ -733,12 +735,11 @@ pub async fn native(assets: &mut Assets, mode: &str) -> Result<()> {
                 Body::Magma(g) => {
                     use crate::magma::Phase;
                     g.yaw = yaw;
-                    g.form = match pose {
+                    g.set_form(match pose {
                         "rock" | "rock-attack" | "rock-death" | "bash" => 2,
                         "cooling" => 1,
                         _ => 0,
-                    };
-                    g.cooling = g.form as f32 * 6.;
+                    });
                     g.set(match pose {
                         "attack" => Phase::Punch,
                         "rock-attack" => Phase::Rock,
@@ -750,6 +751,7 @@ pub async fn native(assets: &mut Assets, mode: &str) -> Result<()> {
                     });
                     g.health = if g.phase == Phase::Dead { 0. } else { 200. };
                     g.frozen = pose == "ice";
+                    g.update_wade(&scene.world);
                     g.time = if pose == "retired" { 20. } else { 0.4 };
                     if pose == "projectile" {
                         g.shots.push(crate::snark::Shot {

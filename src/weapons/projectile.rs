@@ -219,16 +219,22 @@ impl Projectile {
             rotation,
         }
     }
+    /// Native `ProjectileAttack` (FUN_10100110) traces a 1000-unit line along the aim at fire
+    /// time and posts `incoming_proj` to the first entity it meets; the actor keeps the notice
+    /// for 0.1 s (FUN_10005fc0). `INCOMING_PROJECTILE` (FUN_1000e250) then re-traces 1000 units
+    /// along the projectile's own heading and needs that entity to be the actor.
     pub(crate) fn threatens(&self, world: &World, target: combat::Target) -> bool {
         self.alive()
+            && self.age <= 0.1
+            && self.velocity.length_squared() > 0.
             && combat::contact_box(
                 &Context {
                     world,
                     targets: &[target],
                 },
                 self.position,
-                self.position + self.velocity * 0.28,
-                self.half(),
+                self.position + self.velocity.normalize() * 1000.,
+                Vec3::ZERO,
             )
             .is_some()
     }

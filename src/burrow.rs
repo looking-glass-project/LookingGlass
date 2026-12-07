@@ -117,6 +117,12 @@ pub struct Insect {
     drain_clock: f32,
     victim: Option<usize>,
     offset: Vec3,
+    /// c_larva.st PRE_ATTACK, MID_ATTACK, ATTACH_ATTACK: the three clips played after a touch.
+    #[serde(default)]
+    stage: u8,
+    /// Host bone pose (`attach $player tag_back`); only valid while attached.
+    #[serde(skip)]
+    pub anchor: Option<(Vec3, Quat)>,
 }
 impl Insect {
     pub fn new(kind: Kind, feet: Vec3, yaw: f32, scale: f32, seed: usize) -> Self {
@@ -147,6 +153,8 @@ impl Insect {
             chase_age: 0.,
             drain_clock: 0.,
             victim: None,
+            stage: 0,
+            anchor: None,
             offset: Vec3::ZERO,
         }
     }
@@ -183,6 +191,7 @@ impl Insect {
         self.phase = phase;
         self.time = 0.;
         self.contacts = 0;
+        self.stage = 0;
         if !matches!(phase, Phase::Attach | Phase::Suck) {
             self.victim = None;
         }
@@ -213,7 +222,7 @@ impl Insect {
             Phase::Melee => ["attack_slash", "attack_pincers", "attack_sting"][self.variant % 3],
             Phase::Pain => ["pain_shakeoff", "pain_folding", "pain_strong"][self.variant % 3],
             Phase::Leap => "jump_attack",
-            Phase::Attach => "attack_attach",
+            Phase::Attach => ["jump_attack", "jump_attack_hold", "attack_attach"][self.stage.min(2) as usize],
             Phase::Suck => "attack_suck",
             Phase::Detach => "attack_death",
             Phase::Land => "jump_land",
@@ -253,7 +262,6 @@ impl Insect {
     fn sound(&self) -> Option<&'static str> {
         match (self.kind, self.phase) {
             (Kind::Larva, Phase::Leap) => Some("sound/character/larva/jump_attack.wav"),
-            (Kind::Larva, Phase::Attach) => Some("sound/character/larva/attack_attach.wav"),
             (Kind::Larva, Phase::Suck) => Some("sound/character/larva/attack_suck.wav"),
             (Kind::Larva, Phase::Detach) => Some("sound/character/larva/attack_death.wav"),
             (Kind::Larva, Phase::Land) => Some("sound/character/larva/jump_land.wav"),
@@ -594,7 +602,11 @@ impl Insect {
                     return;
                 };
                 let body = self.target(0);
-                let desired = target.center + self.offset;
+                // c_larva.st ATTACH_SUCK: `attach $player tag_back`; the model origin rides the bone.
+                let desired = match self.anchor.filter(|_| self.phase == Phase::Suck) {
+                    Some((at, _)) => at + (body.center - self.feet),
+                    None => target.center + self.offset,
+                };
                 let trace = world.sweep(body.center, desired, body.half);
                 let sight = world.sweep(desired, target.center, Vec3::splat(0.5));
                 // Losing the host, crossing a wall or a teleport releases instead of dragging either body.
@@ -610,8 +622,16 @@ impl Insect {
                 self.feet += desired - body.center;
                 if self.phase == Phase::Attach {
                     if self.time >= duration {
-                        self.enter(Phase::Suck, out);
-                        self.drain_clock = 0.;
+                        if self.stage < 2 {
+                            self.stage += 1;
+                            self.time = 0.;
+                            if self.stage == 2 {
+                                out.sounds.push("sound/character/larva/attack_attach.wav");
+                            }
+                        } else {
+                            self.enter(Phase::Suck, out);
+                            self.drain_clock = 0.;
+                        }
                     }
                 } else {
                     if self.time >= 3. {

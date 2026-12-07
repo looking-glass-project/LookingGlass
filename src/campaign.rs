@@ -253,6 +253,11 @@ pub fn load_visit(
         .with_context(|| format!("Loading {name}"))?;
     map.difficulty = difficulty;
     let mut world = World::from_bsp(&map)?;
+    // Slick floors exist only on Icy Reception (garden4) and the centipede slide tunnels; stray
+    // flags and ice-named shaders elsewhere must not change Alice's footing.
+    if !matches!(name, "garden4" | "centipede1" | "centipede2") {
+        world.clear_slick();
+    }
     save::validate_entry(&map, entry)?;
     let (mut interactions, mut story, hints) = if let Some(saved) = cached {
         let mut saved = saved.clone();

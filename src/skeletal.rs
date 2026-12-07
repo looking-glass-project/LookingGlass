@@ -50,6 +50,8 @@ pub struct Weight {
     pub offset: Vec3,
 }
 pub struct SkinVertex {
+    /// The stored model-space normal; alice.exe FUN_0049fc10 rotates it by every weighted bone.
+    pub normal: Vec3,
     pub uv: Vec2,
     pub weights: Vec<Weight>,
 }
@@ -126,7 +128,7 @@ impl Skeleton {
             let mut vertices = Vec::with_capacity(nv);
             let mut v = p + ov;
             for _ in 0..nv {
-                b.vec3(v)?; // Stored normals are not needed: animated normals are rebuilt.
+                let normal = b.vec3(v)?;
                 let uv = vec2(b.float(v + 12)?, b.float(v + 16)?);
                 let nw = b.count(v + 20, nb)?;
                 ensure!(
@@ -159,7 +161,7 @@ impl Skeleton {
                 for w in &mut weights {
                     w.amount /= total;
                 }
-                vertices.push(SkinVertex { uv, weights });
+                vertices.push(SkinVertex { normal, uv, weights });
             }
             ensure!(v == p + oc, "Unexpected vertex payload size");
             surfaces.push(Surface {
@@ -206,6 +208,11 @@ impl Skeleton {
     }
 }
 impl SkinVertex {
+    /// alice.exe FUN_0049fc10: sum over the weights of amount * (bone rotation * stored normal),
+    /// not renormalised (the cube lookup weights axes by the absolute components).
+    pub fn skinned_normal(&self, pose: &[Transform]) -> Vec3 {
+        self.weights.iter().map(|w| pose[w.bone].rotation * self.normal * w.amount).sum()
+    }
     pub fn position(&self, pose: &[Transform]) -> Vec3 {
         self.weights
             .iter()
@@ -377,6 +384,12 @@ impl Animation {
         if distance <= 0. || !distance.is_finite() {
             return time;
         }
+        // Backward gaits (run_back_*, walk_back_*) travel along -X; weigh by the dominant direction.
+        let sign = if self.frames.iter().map(|f| f.delta.x).sum::<f32>() < 0. {
+            -1.
+        } else {
+            1.
+        };
         let weights: Vec<f32> = self
             .frames
             .iter()
@@ -384,7 +397,7 @@ impl Animation {
                 if vertical {
                     f.delta.z.abs()
                 } else {
-                    f.delta.x.max(0.)
+                    (f.delta.x * sign).max(0.)
                 }
             })
             .collect();
@@ -762,6 +775,7 @@ mod tests {
             surfaces: vec![Surface {
                 name: "m".into(),
                 vertices: vec![SkinVertex {
+                    normal: Vec3::Z,
                     uv: Vec2::ZERO,
                     weights: vec![weight(0, 0.5), weight(2, 0.5), weight(3, 0.)],
                 }],

@@ -70,6 +70,10 @@ impl Scene {
 impl Clockwork {
     pub(super) fn begin(&mut self, kind: Kind) {
         if self.saved.scene.is_none() {
+            if kind == Kind::Hare && self.saved.machine.is_none() {
+                // Hatter1_Cinema1 starts the machine threads after wait(.5) and wait(1).
+                self.saved.machine = Some(self.saved.age + 1.5);
+            }
             self.saved.scene = Some(Scene {
                 kind,
                 time: 0.,

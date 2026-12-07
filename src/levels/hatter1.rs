@@ -59,8 +59,13 @@ struct Saved {
     doors: Vec<f32>,
     holds: Vec<f32>,
     sinks: Vec<f32>,
+    #[serde(default)]
+    sink_vel: Vec<f32>,
     hints: [bool; 2],
     scene: Option<Scene>,
+    /// Age at which the cinematic started the clockwork machine threads.
+    #[serde(default)]
+    machine: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pull: Option<lever::Pull>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,8 +93,10 @@ impl Saved {
             doors: vec![0.; n],
             holds: vec![0.; n],
             sinks: vec![0.; n],
+            sink_vel: vec![0.; n],
             hints: [false; 2],
             scene: None,
+            machine: None,
             pull: None,
             coop: None,
         }
@@ -202,6 +209,8 @@ struct Clockwork {
     cameras: BTreeMap<String, crate::fortress::spline::Spline>,
     floater: crate::fortress::spline::Spline,
     closing_x: [f32; 2],
+    proto: crate::script_machine::Machine,
+    live: Option<crate::script_machine::Machine>,
 }
 fn at(e: &super::Entity) -> Transform {
     Transform {
@@ -216,6 +225,37 @@ fn at(e: &super::Entity) -> Transform {
                 .to_radians(),
         ),
     }
+}
+/// Entities the original machine threads steer, keyed by targetname.
+fn machine_proto(
+    a: &mut Assets,
+    map: &Bsp,
+    points: &BTreeMap<String, Transform>,
+) -> Result<crate::script_machine::Machine> {
+    let mut ents = BTreeMap::new();
+    for e in &map.entities {
+        let (Some(name), Some(class)) = (e.get("targetname"), e.get("classname")) else {
+            continue;
+        };
+        if !matches!(class.as_str(), "script_object" | "script_model") {
+            continue;
+        }
+        let t = at(e);
+        let rot = if class == "script_object" { Quat::IDENTITY } else { t.rotation };
+        let mut ent = crate::script_machine::Entity::new(t.translation, rot);
+        if class == "script_model" {
+            ent.model = e
+                .get("model")
+                .map(|m| m.trim_end_matches(".tik").rsplit('/').next().unwrap_or("").to_ascii_lowercase());
+        }
+        ents.insert(name.clone(), ent);
+    }
+    let src = String::from_utf8_lossy(&a.read("maps/hatter1.scr")?).into_owned();
+    Ok(crate::script_machine::Machine::new(
+        &src,
+        ents,
+        points.iter().map(|(k, v)| (k.clone(), v.translation)).collect(),
+    ))
 }
 impl Clockwork {
     fn load(a: &mut Assets, map: &Bsp) -> Result<Self> {
@@ -271,7 +311,10 @@ impl Clockwork {
                 .collect(),
             true,
         );
+        let proto = machine_proto(a, map, &points)?;
         let mut o = Self {
+            proto,
+            live: None,
             saved: Saved::new(objects.len()),
             objects,
             points,

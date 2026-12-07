@@ -44,8 +44,12 @@ impl Art {
             m.texture = Some(tex.clone());
             for v in &mut m.vertices {
                 let n = v.normal.truncate().normalize_or_zero();
+                // iceblock2's static bulge (width 10, height 10, speed 0) unless fitted.
                 v.position += n * offset(i, v.uv.x, radius);
-                v.color = [255; 4];
+                // cg_freezetype defaults to 2 (cgamex86 0x3001d400): iceblock1 with
+                // entity RGB 255 and iceblock2 with entity RGB 80 (0x30020150).
+                let rgb = if i == 1 { 80 } else { 255 };
+                v.color = [rgb, rgb, rgb, 255];
             }
             render_fx::skin(&m);
         }

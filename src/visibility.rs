@@ -11,6 +11,7 @@ struct Node {
 #[derive(Debug)]
 struct Leaf {
     cluster: i32,
+    area: i32,
     min: Vec3,
     max: Vec3,
     faces: Vec<usize>,
@@ -90,6 +91,7 @@ impl Visibility {
                     .collect::<Result<Vec<_>>>()?;
                 Ok(Leaf {
                     cluster,
+                    area: int(b, 4),
                     min,
                     max,
                     faces,
@@ -116,6 +118,17 @@ impl Visibility {
             clusters,
             face_count,
         })
+    }
+    /// The node planes and leaf areas for native point-in-leaf lookups (entity lighting).
+    pub fn light_tree(&self, planes: &[Plane]) -> crate::entity_light::LeafTree {
+        crate::entity_light::LeafTree {
+            nodes: self
+                .nodes
+                .iter()
+                .map(|n| (planes[n.plane].normal, planes[n.plane].distance, n.children))
+                .collect(),
+            areas: self.leaves.iter().map(|l| l.area).collect(),
+        }
     }
     pub fn cluster(&self, eye: Vec3, planes: &[Plane]) -> Option<usize> {
         if self.nodes.is_empty() || !eye.is_finite() {
@@ -181,12 +194,14 @@ mod tests {
             }],
             leaves: vec![
                 Leaf {
+                    area: 0,
                     cluster: 0,
                     min: vec3(0., -10., -10.),
                     max: Vec3::splat(10.),
                     faces: vec![0],
                 },
                 Leaf {
+                    area: 0,
                     cluster: 1,
                     min: Vec3::splat(-10.),
                     max: vec3(0., 10., 10.),

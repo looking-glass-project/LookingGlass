@@ -36,6 +36,10 @@ pub(crate) use projectile::Projectile;
 
 /// The Vorpal Blade's melee volume (40 units, native +-15 X/Y and 0..24 Z) for
 /// headless route drivers, which use the same contact rules as the live weapon.
+/// The enemy the jacks, cards and mallet track (`Player::FindClosestEnemyInRadius`).
+pub(crate) fn aim_target(ctx: &CombatContext<'_>, origin: Vec3, aim: Vec3) -> Option<usize> {
+    projectile::target(ctx, origin, aim)
+}
 pub(crate) fn blade_melee(ctx: &CombatContext<'_>, origin: Vec3, aim: Vec3) -> Vec<Hit> {
     projectile::melee(ctx, origin, aim)
 }
@@ -598,7 +602,12 @@ impl Actions {
                     anchors: None,
                     pose: if fire && attack {
                         let sample = self.clips[p.clip].sample(p.time, false);
-                        let incoming = if self.selected == 4 && p.clip == 12 {
+                        // A held Staff middle loop wraps its clock every 0.25 s; only its
+                        // first entry blends in, or each wrap snaps back toward the
+                        // pose captured when the hold began (a 4 Hz twitch).
+                        let incoming = if (self.selected == 4 && p.clip == 12)
+                            || p.stage == Stage::Sustain
+                        {
                             1.
                         } else {
                             (p.time / 0.08).min(1.)
@@ -660,7 +669,9 @@ impl Actions {
         events.blade_return = std::mem::take(&mut self.return_pending);
         self.pose = base.to_vec();
         if let Some(play) = &self.playing {
-            let incoming = if self.selected == 4 && play.clip == 12 {
+            let incoming = if (self.selected == 4 && play.clip == 12)
+                || play.stage == Stage::Sustain
+            {
                 1.
             } else {
                 (play.time / 0.08).min(1.)
@@ -865,9 +876,24 @@ impl Prop {
                 .or_else(|| def.skins.get("all"))
                 .with_context(|| format!("Weapon surface skin missing: {}/{}", def.path, s.name))?;
             let path = texture::resolve(assets, &format!("{}/{skin}", def.path), specs)
-                .or_else(|| texture::resolve(assets, skin, specs))
-                .with_context(|| format!("Weapon texture {skin}"))?;
-            let image = texture::decode(assets, &path)?;
+                .or_else(|| texture::resolve(assets, skin, specs));
+            // Shaders such as fx/rift_base draw `$whiteimage`, which has no file.
+            let white = path.is_none()
+                && specs.get(&skin.to_ascii_lowercase()).is_some_and(|spec| {
+                    spec.stages.iter().flat_map(|st| &st.images).any(|c| c == "$whiteimage" || c == "*white")
+                });
+            let image = if white {
+                texture::RgbaImage {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![255; 4],
+                }
+            } else {
+                texture::decode(
+                    assets,
+                    &path.with_context(|| format!("Weapon texture {skin}"))?,
+                )?
+            };
             let tex = Texture2D::from_rgba8(image.width, image.height, &image.pixels);
             tex.set_filter(FilterMode::Linear);
             material_layers.push(crate::render_fx::register(
@@ -897,6 +923,9 @@ impl Prop {
             meshes,
             scale: def.scale,
         })
+    }
+    pub(crate) fn surface_names(&self) -> Vec<String> {
+        self.model.surfaces.iter().map(|s| s.name.clone()).collect()
     }
     pub(crate) fn point(&self, attachment: Transform, tag: &str, scale: f32) -> Vec3 {
         attachment.point(self.model.tags.get(tag).map_or(Vec3::ZERO, |v| v[0]) * self.scale * scale)
@@ -1243,6 +1272,9 @@ pub struct Visuals {
     pub hits: Vec<Hit>,
 }
 impl Visuals {
+    pub fn eye(&self) -> Vec3 {
+        self.eye
+    }
     pub fn croquet_in_flight(&self) -> bool {
         self.projectiles.iter().any(|p| p.model == 11)
     }
@@ -1260,7 +1292,13 @@ impl Visuals {
             actions.end_staff();
         }
     }
-    pub fn audio_loops(&self) -> Vec<crate::audio::LoopCue> {
+    /// `wand_held`: the ice wand is the shown weapon (any scale), so its restored idle loop plays
+    /// whenever no fire loop has replaced it (one TIKI loopsound slot per entity).
+    /// Demon king earthquake camera kick in degrees (pitch, yaw, roll).
+    pub fn view_kick(&self) -> Vec3 {
+        self.dice.view_kick()
+    }
+    pub fn audio_loops(&self, wand_held: bool) -> Vec<crate::audio::LoopCue> {
         let ice_loop = self
             .ice
             .pulses
@@ -1271,6 +1309,14 @@ impl Visuals {
                 origin: self.eye,
                 path: if p.2 { ice::WALL_FIRE } else { ice::FIRE },
                 clock: Some((self.ice.clock - p.0) as f32),
+            })
+            .or_else(|| {
+                wand_held.then_some(crate::audio::LoopCue {
+                    id: 0x2_0000_0000usize,
+                    origin: self.eye,
+                    path: ice::IDLE,
+                    clock: None,
+                })
             });
         self.projectiles
             .iter()
@@ -1305,6 +1351,14 @@ impl Visuals {
                     }),
             )
             .chain(ice_loop)
+            .chain(self.dice.demon.iter().filter_map(|d| {
+                d.loop_sound().map(|path| crate::audio::LoopCue {
+                    id: 0x5_0000_0000usize,
+                    origin: d.center(),
+                    path,
+                    clock: None,
+                })
+            }))
             .chain(self.heavy.charge.iter().map(|c| crate::audio::LoopCue {
                 id: 0x3_0000_0000usize + c.id as usize,
                 origin: c.pose.translation,
@@ -1346,6 +1400,12 @@ impl Visuals {
     }
     pub fn stop_ice(&mut self) {
         self.ice.stop();
+    }
+    pub fn frozen(&self) -> Option<(f32, Vec3, f32)> {
+        self.ice.frozen()
+    }
+    pub fn phantasm_freeze(&mut self, feet: Vec3, yaw: f32) -> bool {
+        self.ice.phantasm(feet, yaw)
     }
     pub fn frozen_body(&self, meshes: &[Option<Mesh>]) {
         if self.ice.locked() {
@@ -1514,7 +1574,10 @@ impl Visuals {
         atmosphere.apply(&self.effect_material, camera);
     }
     pub fn lights(&self) -> Vec<crate::lighting::Light> {
-        self.jacks
+        self.dice_art
+            .lights(&self.dice)
+            .into_iter()
+            .chain(self.jacks
             .pieces
             .iter()
             .filter(|p| !p.silent)
@@ -1531,6 +1594,7 @@ impl Visuals {
                     150.
                 },
                 only_models: false,
+                additive: false,
                 flare: false,
             })
             .chain(
@@ -1554,6 +1618,7 @@ impl Visuals {
                                     250.
                                 },
                                 only_models: false,
+                                additive: false,
                                 flare: false,
                             }),
                     )
@@ -1566,6 +1631,7 @@ impl Visuals {
                                 color: vec3(1., 0.5, 0.) * (1. - (b.age - 0.1) / 0.5),
                                 radius: 300.,
                                 only_models: false,
+                                additive: false,
                                 flare: false,
                             }),
                     ),
@@ -1588,6 +1654,7 @@ impl Visuals {
                             500.
                         },
                         only_models: false,
+                        additive: false,
                         flare: false,
                     }),
             )
@@ -1596,6 +1663,7 @@ impl Visuals {
                 color: vec3(0.15, 0.15, 0.5),
                 radius: 200.,
                 only_models: false,
+                additive: false,
                 flare: false,
             }))
             .chain(
@@ -1608,8 +1676,10 @@ impl Visuals {
                         color: vec3(1., 1., 0.),
                         radius: 300.,
                         only_models: false,
+                        additive: false,
                         flare: false,
                     }),
+            )
             )
             .collect()
     }
@@ -1909,7 +1979,9 @@ impl Visuals {
                     self.first_person,
                     8.,
                 );
-                self.dice.throw(self.dice_count, origin, aimed);
+                // The dice land on the pentagram reticle when it is valid, not on an enemy.
+                let locked = crate::targeting::dice_reticle(world, eye, direction);
+                self.dice.throw_at(self.dice_count, origin, aimed, locked);
                 return;
             }
             if weapon == 1 || p.alternate() {
@@ -2205,8 +2277,12 @@ impl Visuals {
                 self.props[10].draw(anchors[1], 1., fullbright);
             }
         }
-        if [0, 3, 5].contains(&index) {
-            if let Some(age) = actions.return_age() {
+        if [0, 3, 5, 6].contains(&index) {
+            if let Some(age) = if index == 6 {
+                self.dice.return_age()
+            } else {
+                actions.return_age()
+            } {
                 crate::render::depth_read_only(|| self.draw_return(anchors[0], age));
             }
         }
@@ -2216,6 +2292,7 @@ impl Visuals {
                 scale * self.view_scale,
                 self.ice.clock as f32,
                 self.eye,
+                false,
             );
         }
     }
@@ -2299,6 +2376,14 @@ impl Visuals {
         }
         gl_use_default_material();
     }
+    pub fn advance_ice_clock_for_check(&mut self, dt: f64) {
+        self.ice.clock += dt;
+    }
+    /// The ice wand an idle gesture carries keeps its always-on `ice_effect` mist emitter.
+    pub fn attached_ice_mist(&mut self, pose: Transform, scale: f32, camera: Vec3) {
+        self.ice_art
+            .held_mist(pose, scale, self.ice.clock as f32, camera, true);
+    }
     pub fn draw_effects(
         &mut self,
         body_material: &crate::character::SkinMaterial,
@@ -2313,9 +2398,13 @@ impl Visuals {
         for d in &self.dice.dice {
             self.props[12].draw(
                 Transform {
-                    translation: d.position,
-                    rotation: Quat::from_rotation_x(d.age * 7.)
-                        * Quat::from_rotation_y(d.age * 11.),
+                    translation: d.shown(),
+                    // A die that has stopped no longer tumbles.
+                    rotation: if d.resting {
+                        Quat::IDENTITY
+                    } else {
+                        Quat::from_rotation_x(d.age * 7.) * Quat::from_rotation_y(d.age * 11.)
+                    },
                 },
                 1.,
                 fullbright,

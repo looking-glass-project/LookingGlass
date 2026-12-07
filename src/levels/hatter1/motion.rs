@@ -55,7 +55,7 @@ pub(super) fn load(map: &Bsp) -> Result<Vec<Object>> {
             let speed = num(
                 e,
                 "speed",
-                if class == "func_sinkobject" { 8. } else { 100. },
+                if class == "func_sinkobject" { 50. } else { 100. },
             );
             // Cache local brush geometry once. Placing it only transforms the
             // bounds until a collision query actually reaches the machine.
@@ -135,8 +135,7 @@ impl Clockwork {
         for (k, o) in self.objects.iter().enumerate() {
             if o.class == "func_sinkobject" {
                 let occupied = supports.iter().any(|s| s.is_some_and(|(i, _)| i == k));
-                let speed = if occupied { o.speed } else { o.speed.min(100.) };
-                self.saved.sinks[k] = approach(self.saved.sinks[k], if occupied { o.limit } else { 0. }, speed * dt);
+                sink_step(&mut self.saved, (o.speed, o.limit), k, occupied, dt, before.age);
             }
             if !o.class.contains("door") { continue; }
             let scripted = self.door_target(o);
@@ -175,7 +174,7 @@ impl Clockwork {
                 }
             }
             if attempt == 0 && !blocked_sinks.is_empty() {
-                for k in blocked_sinks { self.saved.sinks[k] = before.sinks[k]; }
+                for k in blocked_sinks { self.saved.sinks[k] = before.sinks[k]; self.saved.sink_vel[k] = 0.; }
                 continue;
             }
             for (i, a) in proposed.iter().enumerate() {
@@ -197,7 +196,42 @@ impl Clockwork {
         unreachable!("Second carry attempt always commits or rolls back")
     }
 
+    /// Bring the replayed machine threads to the saved age (rewinding replays from the start).
+    fn sync_machine(&mut self) {
+        let Some(start) = self.saved.machine else {
+            self.live = None;
+            return;
+        };
+        let rel = self.saved.age - start;
+        if rel < 0. {
+            self.live = None;
+            return;
+        }
+        if self.live.as_ref().is_none_or(|m| m.now > rel + crate::script_machine::TICK) {
+            let mut m = self.proto.clone();
+            m.start(&[
+                "Fingers_Init_Thread",
+                "Conveyor1_Thread",
+                "Conveyor2_Thread",
+                "Child_Cage_Init_Thread",
+            ]);
+            self.live = Some(m);
+        }
+        if let Some(m) = &mut self.live {
+            // Hatter1_Cinema1 starts the grabber after waitfor($fakeplayer): the 2.5 s walk to
+            // the machine (scene time 4.0, 2.5 s after the first group).
+            if !m.late && rel >= 2.5 {
+                m.advance_to(2.5);
+                m.start(&["Grabber_Thread"]);
+                m.late = true;
+            }
+            m.advance_to(rel);
+        }
+    }
     pub(super) fn rebuild(&mut self, map: &Bsp) -> Result<()> {
+        self.sync_machine();
+        let live = self.live.take();
+        let machine_t = self.saved.machine.map_or(0., |m| self.saved.age - m);
         let s = &self.saved;
         let ct = s.elapsed(s.clock, 5.);
         let scene = s.scene.as_ref();
@@ -251,6 +285,22 @@ impl Clockwork {
                     // The index order of owned brushes is stable across loads.
                     let index = map.entities.iter().take(j).filter(|e| owns(e)).count();
                     o.pose.translation.z -= s.sinks[index];
+                }
+            }
+            if let Some((p, r)) = live
+                .as_ref()
+                .filter(|m| o.class == "script_object" && m.ents.get(&o.name).is_some_and(|e| e.active))
+                .and_then(|m| m.pose(&o.name, machine_t))
+            {
+                o.pose.translation = p;
+                o.pose.rotation = r;
+            }
+            if let Some(e) = live.as_ref().and_then(|m| m.ents.get(&o.name)) {
+                if o.class == "script_object" && !e.visible {
+                    o.draw = false;
+                }
+                if o.class == "script_object" && !e.solid {
+                    o.solid = false;
                 }
             }
             match o.name.as_str() {
@@ -318,6 +368,22 @@ impl Clockwork {
                     )
                 }
                 "cam_gear1" => o.pose.rotation = Quat::from_rotation_y((t * 90.).to_radians()),
+                // Hatter1_Cinema1 machine threads: they start once the fade-in begins (1.5 s in)
+                // and then loop for the rest of the scene.
+                "clock_osc_button1" | "clock_osc_button2" | "clock_osc_button3" | "clock_osc_button4" => {
+                    let i = (o.name.as_bytes()[o.name.len() - 1] - b'1') as usize;
+                    o.pose.translation.y += scene
+                        .filter(|v| v.kind == Kind::Hare)
+                        .map_or(0., |v| osc_button(i, v.time - 1.5));
+                }
+                "clock_whirler" => {
+                    if let Some(v) = scene.filter(|v| v.kind == Kind::Hare && v.time > 1.5) {
+                        let p = (v.time - 1.5 - 0.1).max(0.).rem_euclid(4.);
+                        let f = if p < 3. { p / 3. } else { 1. - (p - 3.) };
+                        o.pose.translation.x -= 64. * f;
+                        o.pose.rotation = Quat::from_rotation_y(-(180. * f).to_radians());
+                    }
+                }
                 "plunger" => {
                     let a = t.rem_euclid(4.);
                     o.pose.translation.z += if a < 3. { 40. * a } else { 120. * (4. - a) };
@@ -382,11 +448,21 @@ impl Clockwork {
                     }
                 }
                 "dormouse_beam_wand" => {
-                    if let Some(a) = s.hare {
-                        o.pose.rotation = Quat::from_rotation_z(
-                            (60. * (((t - a).rem_euclid(8.) / 0.5).min(1.))).to_radians(),
-                        );
-                    }
+                    // Script: rotateZdown(60) at start (roll -60), then every 8 s rotateZup(60)
+                    // in 0.5 s, hold 2 s, rotateZdown(60) in 1 s. rotateZ is roll: local X.
+                    let roll = s.hare.map_or(-60., |a| {
+                        let p = (t - a).rem_euclid(8.);
+                        if p < 0.5 {
+                            -60. + 60. * (p / 0.5)
+                        } else if p < 2.5 {
+                            0.
+                        } else if p < 3.5 {
+                            -60. * (p - 2.5)
+                        } else {
+                            -60.
+                        }
+                    });
+                    o.pose.rotation = Quat::from_rotation_x(roll.to_radians());
                 }
                 n if n.contains("sky") || n.ends_with("_light") || n == "clock_light" => {
                     o.draw = false;
@@ -398,6 +474,7 @@ impl Clockwork {
                 o.collider = o.shape.at(o.pose.translation, o.pose.rotation);
             }
         }
+        self.live = live;
         Ok(())
     }
     fn door_target(&self, o: &Object) -> Option<bool> {
@@ -506,12 +583,7 @@ impl Clockwork {
         for (k, o) in self.objects.iter().enumerate() {
             if o.class == "func_sinkobject" {
                 let occupied = support.is_some_and(|(j, _)| j == k);
-                let speed = if occupied { o.speed } else { o.speed.min(100.) };
-                self.saved.sinks[k] = approach(
-                    self.saved.sinks[k],
-                    if occupied { o.limit } else { 0. },
-                    speed * dt,
-                );
+                sink_step(&mut self.saved, (o.speed, o.limit), k, occupied, dt, old.age);
             }
             if !o.class.contains("door") {
                 continue;
@@ -557,6 +629,7 @@ impl Clockwork {
             // doors and scene clocks while Alice remains on the chair.
             if let Some((k, _)) = support.filter(|(k, _)| self.objects[*k].class == "func_sinkobject") {
                 self.saved.sinks[k] = old.sinks[k];
+                self.saved.sink_vel[k] = 0.;
                 self.rebuild(map)?;
                 w.set_dynamic(fixed.iter().cloned().chain(self.colliders()).collect());
                 if w.body_clear(p.feet) {
@@ -572,6 +645,38 @@ impl Clockwork {
         Ok(())
     }
 }
+    /// Native `SinkObject` (fgamex86 FUN_100e9900 fall, 0x100e9b10 adjust), stepped at sv_fps 20.
+    /// Each 0.05 s tick: while stood on, downward velocity grows by `speed * 0.004`; otherwise the
+    /// spring `v = (v - sink * 0.02) * 0.95` pulls it home and snaps below 0.5 units and 1 u/s.
+    /// Position integrates the velocity every frame and is clamped at the sink limit.
+fn sink_step(saved: &mut super::Saved, (speed, limit): (f32, f32), k: usize, occupied: bool, dt: f32, old_age: f32) {
+    let n = saved.sinks.len();
+    saved.sink_vel.resize(n, 0.);
+    let accel = speed * 0.004;
+    let ticks = (saved.age * 20.).floor() as i64 - (old_age * 20.).floor() as i64;
+        let (mut z, mut v) = (saved.sinks[k], saved.sink_vel[k]);
+        for _ in 0..ticks.clamp(0, 8) {
+            if occupied {
+                v += accel;
+            } else {
+                v = (v - z * 0.02) * 0.95;
+                if z.abs() < 0.5 && v.abs() < 1. {
+                    z = 0.;
+                    v = 0.;
+                }
+            }
+        }
+        z += v * dt;
+        if z > limit {
+            z = limit;
+            v = 0.;
+        } else if z < 0. {
+            z = 0.;
+            v = 0.;
+        }
+    saved.sinks[k] = z;
+    saved.sink_vel[k] = v;
+}
 pub(super) fn dunk(t: f32) -> f32 {
     let t = (t - 3.).max(0.).rem_euclid(12.);
     if t < 0.5 {
@@ -581,4 +686,28 @@ pub(super) fn dunk(t: f32) -> f32 {
     } else {
         300. * (1. - ((t - 6.) / 3.6).min(1.))
     }
+}
+
+/// North offset of oscillator button `i` (0..4) `t` seconds after its thread starts: the
+/// script sets 0/4/8/12 units at 0.1 s, then steps every 0.3 s through six north/south patterns.
+fn osc_button(i: usize, t: f32) -> f32 {
+    const STEPS: [[f32; 4]; 7] = [
+        [0., 4., 8., 12.],
+        [4., 8., 12., 8.],
+        [8., 12., 8., 4.],
+        [12., 8., 4., 0.],
+        [8., 4., 0., 4.],
+        [4., 0., 4., 8.],
+        [0., 4., 8., 12.],
+    ];
+    if t <= 0. {
+        return 0.;
+    }
+    if t < 0.1 {
+        return STEPS[0][i] * (t / 0.1);
+    }
+    let t = t - 0.1;
+    let n = (t / 0.3).floor() as usize % 6;
+    let f = (t / 0.3).fract();
+    STEPS[n][i] + (STEPS[n + 1][i] - STEPS[n][i]) * f
 }

@@ -38,7 +38,7 @@ impl Impacts {
         if let Some(loot) = players.first().and_then(|(s, _)| s.loot.get(visit)) {
             if self.seen.len() != loot.awarded.len() {
                 if !first {
-                    for d in &loot.drops {
+                    for d in loot.drops.iter().chain(loot.pending.iter().map(|(_, d)| d)) {
                         if !self.seen.contains(&d.id) {
                             self.emit(world, d.origin, 14.);
                         }

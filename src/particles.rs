@@ -852,6 +852,8 @@ impl Steam {
                 // bubble sprite at scale .25 is far smaller than this renderer's 64 px baseline.
                 if model.starts_with("fx_emitter_waterspray")
                     || model.starts_with("fx_bubbles_")
+                    || model.starts_with("fx_waterfall_g")
+                    || model.starts_with("fx_wfall_face")
                     || model == "fx_mockturtle_launcher.tik"
                 {
                     // Original engine sprites: half-extent = texture width / 2 * scale, and

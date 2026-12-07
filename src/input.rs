@@ -173,8 +173,8 @@ pub const PAD_BUTTONS: &[(&str, u32)] = &[
     ("LT", 0x10000),
     ("RT", 0x20000),
 ];
-/// Name shown for a stored pad button (preferences keep the Xbox names). The PS5 build shows
-/// the DualSense names; other platforms are unchanged.
+/// Name shown for a stored pad button (preferences keep the Xbox names). Builds for
+/// PlayStation-layout controllers show those names; other platforms are unchanged.
 pub fn pad_label(name: &str) -> String {
     if !cfg!(target_os = "freebsd") {
         return name.to_owned();
@@ -196,7 +196,7 @@ pub fn pad_label(name: &str) -> String {
     }
     .to_owned()
 }
-/// Hint sentences written with Xbox names, re-worded word by word for the DualSense.
+/// Hint sentences written with Xbox names, re-worded word by word for PlayStation-layout controllers.
 pub fn pad_text(text: &str) -> String {
     if !cfg!(target_os = "freebsd") {
         return text.to_owned();

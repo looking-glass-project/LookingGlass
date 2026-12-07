@@ -430,7 +430,7 @@ impl Ui {
     }
     pub fn cursor(&self) {
         let p = mouse_position();
-        // Without a mouse (PS5) the pointer never moves from its initial corner; drawing it
+        // Without a mouse (controller-only platforms) the pointer never moves from its initial corner; drawing it
         // there only covers whatever is in the top-left (such as the FPS counter).
         thread_local! {
             static FIRST: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };

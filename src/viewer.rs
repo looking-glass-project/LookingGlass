@@ -650,6 +650,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         inventory::pickups_for_visit(&scene.map, &maps[current], entry_spawn.as_deref(), &catalog);
     let mut pickup_clock = 0.;
     let mut pickup_feedback = inventory::PickupFeedback::default();
+    let mut impacts = crate::impact_marks::Impacts::default();
     let mut environment_clock = 0.;
     audio.load(&mut assets, &maps[current], &scene.map);
     let mut story = crate::story::Story::load(&mut assets, &maps[current]);
@@ -798,6 +799,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
             story = r.story;
             hints = r.hints;
             npcs = r.npcs;
+            impacts = Default::default();
             alice = r.alice;
             steam = r.steam;
             campaign = r.game.campaign;
@@ -892,7 +894,10 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
     }
     retry.remember(game_snapshot!());
     if crate::ui_probe::enabled() { crate::ui_probe::solo("solo-initial", &game_snapshot!()); }
+    crate::frame_profile::finish_load();
     loop {
+        // Only completed active frames include the wait for presentation.
+        let interval_start = crate::frame_profile::interval_start();
         crate::ui_probe::screen(if paused { "solo-paused" } else { "solo-play" }, &[], "");
         let mut frame_profile = crate::frame_profile::span("frame_cpu");
         let frame_started = std::time::Instant::now();
@@ -1778,6 +1783,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                         hints = next.hints;
                         steam = next.steam;
                         npcs = next.npcs;
+                        impacts = Default::default();
                         interactions = next.interactions;
                         story = next.story;
                         if console_map {
@@ -1855,6 +1861,10 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                 pitch -= dt;
             }
             pitch = pitch.clamp(-1.5, 1.5);
+            let tether = npcs.tether_source(player.eye()).filter(|_| !scripted_view && !flying);
+            if let Some(source) = tether {
+                player.face_tether(&mut yaw, source, dt);
+            }
             let forward = vec3(
                 yaw.cos() * pitch.cos(),
                 yaw.sin() * pitch.cos(),
@@ -2023,6 +2033,10 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                         control = Controls::default();
                     }
                     let _pre_clock = crate::frame_profile::span("pre_clock");
+                    if tether.is_some() {
+                        control = Controls::default();
+                        player.velocity = Vec3::Z * player.velocity.z;
+                    }
                     scene.world.set_weapon_obstacles(alice.ice_targets());
                     clock.advance(elapsed as f64, &scene.world, &mut player, control);
                 }
@@ -2349,6 +2363,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                     hints = next.hints;
                     steam = next.steam;
                     npcs = next.npcs;
+                    impacts = Default::default();
                     interactions = next.interactions;
                     story = next.story;
                     environment_clock = next.environment_clock;
@@ -2833,6 +2848,10 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                 hud.announce(message);
             }
         }
+        if loot_visit == save::visit_key(&maps[current], entry_spawn.as_deref()) {
+            impacts.update(&scene.world, if active { world_dt } else { 0. },
+                &loot_visit, &[(&stats, player.feet)]);
+        }
         if stats.active_power().map(|(k, _)| k) != power_before {
             if let Some((kind, _)) = stats.active_power() {
                 audio.world_effect(match kind {
@@ -3203,7 +3222,8 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         drop(blood_span);
         level_art.story_pose(&story);
         { let _p = crate::frame_profile::span("level_art_draw");
-        level_art.draw(&interactions, &hints, &scene.atmosphere, camera, fullbright); }
+        level_art.draw(&interactions, &hints, &scene.atmosphere, camera, fullbright);
+        impacts.draw(camera); }
         { let _p = crate::frame_profile::span("a_power");
         power_art.draw(
             &pickups,
@@ -3655,6 +3675,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         crate::hud::set_split(cpu_ms, &crate::frame_profile::take_frame());
         crate::hud::set_perf(cpu_ms, scene.stats.layers, scene.stats.verts);
         next_frame().await;
+        if active {
+            crate::frame_profile::record_interval(interval_start);
+        }
     }
     if saves_enabled && played && stats.alive() && options.frames.is_none() && !post_game {
         if let Err(e) =

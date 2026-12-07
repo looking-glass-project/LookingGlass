@@ -464,10 +464,19 @@ impl Castle {
             out.sounds.extend(f.sounds);
             out.spatial_sounds.extend(f.spatial_sounds);
         }
-        CombatPiece::separate(
-            &mut self.saved.cast.iter_mut().map(|a| &mut a.piece).collect::<Vec<_>>(),
-            world,
-        );
+        let mut bodies = self.saved.cast.iter_mut().filter_map(|actor| {
+            let p = &mut actor.piece;
+            if !p.active || p.health <= 0. || p.script_wait
+                || actor.walk.is_some() || actor.flight.is_some()
+            {
+                return None;
+            }
+            Some(crate::combat::ground::Body {
+                half: p.kind.half() * p.scale,
+                feet: &mut p.feet,
+            })
+        }).collect::<Vec<_>>();
+        crate::combat::ground::separate(world, &mut bodies, dt);
         for h in hits {
             self.cast_hit(h);
         }
@@ -479,6 +488,7 @@ impl Castle {
             .iter()
             .filter(|a| !a.white)
             .map(|a| crate::loot::Source {
+                corpse_visible: a.piece.health <= 0. && a.piece.visual_scale(&self.data) > 0.,
                 id: a.id(),
                 feet: a.piece.feet,
                 grade: a.piece.kind.grade(),

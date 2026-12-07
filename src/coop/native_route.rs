@@ -515,7 +515,7 @@ async fn run(a: &mut Assets, spec: Spec) -> Result<()> {
                     work |= arena.stage.interactions.duchess.as_ref().is_some_and(|d|
                         d.state.stage == crate::duchess::Stage::Fighting);
                     let drop = (body.stats.sanity()<99. || body.stats.will()<99.).then(|| body.stats.loot.get(&arena.visit_key))
-                        .flatten().and_then(|loot| loot.drops.iter()
+                        .flatten().and_then(|loot| loot.available()
                             .filter(|d| d.origin.truncate().distance(home[i].truncate())<*radius && (d.origin.z-p.feet.z).abs()<90.)
                             .filter_map(|d|world.actor_footing(d.origin+Vec3::Z*16.,PLAYER_CENTER,PLAYER_HALF,180.)
                                 .map(|at|(d,at)))

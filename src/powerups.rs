@@ -423,7 +423,7 @@ impl Art {
         drop(pre_items);
         let pre_essence = crate::frame_profile::span("pre_pessence");
         if let Some(loot) = stats.loot.get(visit) {
-            essences.extend(loot.drops.iter().map(|d| {
+            essences.extend(loot.available().map(|d| {
                 (d.grade, d.origin, (d.age < crate::loot::GROW_CLIP_SECONDS).then_some(d.age))
             }));
         }

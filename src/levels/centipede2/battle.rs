@@ -380,6 +380,7 @@ impl Battle {
                 feet: l.feet,
                 grade: crate::loot::Grade::Small,
                 dead: l.health <= 0.,
+                corpse_visible: false,
             })
             .collect()
     }

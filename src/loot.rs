@@ -54,9 +54,13 @@ pub struct Source {
     pub feet: Vec3,
     pub grade: Grade,
     pub dead: bool,
+    pub corpse_visible: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Drop {
+    // Older saves contain only rewards which were already on the ground.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
     pub id: usize,
     pub origin: Vec3,
     pub grade: Grade,
@@ -83,6 +87,9 @@ pub struct Loot {
 /// Seconds a corpse lingers before its essence is released.
 pub const CORPSE_SECONDS: f32 = 4.;
 impl Loot {
+    pub fn available(&self) -> impl Iterator<Item = &Drop> {
+        self.drops.iter().filter(|d| !d.pending)
+    }
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.awarded.len() <= 4096 && self.drops.len() <= 4096,
@@ -116,6 +123,9 @@ impl Loot {
         });
         self.drops.extend(ready);
         self.drops.retain_mut(|d| {
+            if d.pending {
+                return true;
+            }
             d.age += dt;
             d.remaining -= dt;
             while d.remaining <= 0. {
@@ -129,6 +139,15 @@ impl Loot {
         });
     }
     pub fn defeated(&mut self, before: &[Source], after: &[Source], world: &World) {
+        // Reserve the award on the live-to-dead transition. Its lifetime
+        // starts only when the corresponding body finishes fading or leaves.
+        let queued = self.pending.iter_mut().map(|(_, d)| d);
+        for d in self.drops.iter_mut().chain(queued).filter(|d| d.pending) {
+            d.pending = after.iter().any(|s| s.id == d.id && s.dead && s.corpse_visible);
+            if !d.pending {
+                d.age = 0.;
+            }
+        }
         for s in after.iter().filter(|s| s.dead) {
             // Old corpses, scripted hiding and despawning do not create fresh rewards.
             if !before.iter().any(|b| b.id == s.id && !b.dead) || !self.awarded.insert(s.id) {
@@ -141,21 +160,24 @@ impl Loot {
             } else {
                 start.lerp(start - Vec3::Z * 4096., floor.fraction)
             };
-            self.pending.push((
-                CORPSE_SECONDS,
-                Drop {
-                    id: s.id,
-                    origin,
-                    grade: s.grade,
-                    remaining: s.grade.duration(),
-                    age: 0.,
-                },
-            ));
+            let drop = Drop {
+                pending: s.corpse_visible,
+                id: s.id,
+                origin,
+                grade: s.grade,
+                remaining: s.grade.duration(),
+                age: 0.,
+            };
+            if s.corpse_visible {
+                // Released (and its grow clip started) when the body finishes fading.
+                self.drops.push(drop);
+            } else {
+                self.pending.push((CORPSE_SECONDS, drop));
+            }
         }
     }
     pub fn pickups(&self, visit: &str) -> Vec<Pickup> {
-        self.drops
-            .iter()
+        self.available()
             .filter(|d| d.age >= GROW_SECONDS)
             .map(|d| Pickup {
                 id: format!("drop:{visit}:{}", d.id),
@@ -226,6 +248,7 @@ pub fn check_school_contacts(assets: &mut crate::assets::Assets) -> Result<()> {
                     Loot { pending: Vec::new(),
                         awarded: BTreeSet::from([9]),
                         drops: vec![Drop {
+                            pending: false,
                             id: 9,
                             origin,
                             grade: Grade::Small,
@@ -271,6 +294,30 @@ pub fn check_school_contacts(assets: &mut crate::assets::Assets) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn fading_body_reserves_one_reward_without_drawing_collecting_or_decaying_it() {
+        let world = World::fixture(&[]);
+        let live = Source { id: 7, feet: Vec3::ZERO, grade: Grade::Large,
+            dead: false, corpse_visible: false };
+        let fading = Source { dead: true, corpse_visible: true, ..live };
+        let gone = Source { corpse_visible: false, ..fading };
+        let mut stats = Stats::default();
+        stats.damage(60.);
+        stats.spend_will(60.);
+        assert!(tick(&mut stats, "map", 0.1, &[live], &[fading], Vec3::ZERO, &world).is_empty());
+        let mut stats: Stats = serde_json::from_value(serde_json::to_value(stats).unwrap()).unwrap();
+        assert!(tick(&mut stats, "map", 12., &[fading], &[fading], Vec3::ZERO, &world).is_empty());
+        assert!(stats.loot["map"].pickups("map").is_empty());
+        assert!(stats.loot["map"].available().next().is_none());
+        // Released once the body is gone, then collectable after the grow clip's frame 40.
+        assert!(tick(&mut stats, "map", 0.1, &[fading], &[gone], Vec3::ZERO, &world).is_empty());
+        assert!(stats.loot["map"].available().next().is_some());
+        let reward = tick(&mut stats, "map", GROW_SECONDS, &[gone], &[gone], Vec3::ZERO, &world);
+        assert_eq!(reward.len(), 1);
+        assert_eq!((stats.sanity(), stats.will()), (90., 90.));
+        assert!(tick(&mut stats, "map", 0.1, &[live], &[gone], Vec3::ZERO, &world).is_empty());
+    }
+
+    #[test]
     fn dropped_essence_is_reachable_from_a_step_after_reload() {
         let world = World::fixture(&[
             (vec3(-1000., -1000., -100.), vec3(1000., 1000., 0.)),
@@ -278,6 +325,7 @@ mod tests {
         ]);
         let before = [Source {
             id: 9,
+            corpse_visible: false,
             feet: vec3(8., 0., 0.1),
             grade: Grade::Large,
             dead: false,
@@ -327,6 +375,7 @@ mod tests {
                 Loot { pending: Vec::new(),
                     awarded: BTreeSet::from([4]),
                     drops: vec![Drop {
+                        pending: false,
                         id: 4,
                         origin: Vec3::ZERO,
                         grade: Grade::Small,
@@ -351,6 +400,7 @@ mod tests {
         ]);
         let before = [Source {
             id: 3,
+            corpse_visible: false,
             feet: vec3(20., 0., 1.),
             grade: Grade::Large,
             dead: false,
@@ -411,6 +461,7 @@ mod tests {
         let mut a = Loot { pending: Vec::new(),
             awarded: BTreeSet::from([7]),
             drops: vec![Drop {
+                pending: false,
                 id: 7,
                 origin: Vec3::ZERO,
                 grade: Grade::Large,

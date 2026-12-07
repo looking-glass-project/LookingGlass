@@ -178,6 +178,11 @@ impl Arena {
                 character.dismiss_summon();
             }
         }
+        let tethered = roster.players.each_ref().map(|body| body.stats.alive()
+            && !self.stage.story.busy() && self.npcs.tether_source(body.player.eye()).is_some());
+        for (body, tether) in roster.players.iter_mut().zip(tethered) {
+            if tether { body.player.velocity = Vec3::Z * body.player.velocity.z; }
+        }
         let held = std::array::from_fn(|i| self.stage.interactions.duchess.as_ref()
             .is_some_and(|d| d.coop_controlled(i))
             || self.stage.interactions.levels.iter().any(|s| s.ctl.coop_controlled(i)));
@@ -193,7 +198,7 @@ impl Arena {
             if !self.stage.story.busy() {
                 movement.use_pressed |= input.rope_use(&body.player, world);
             }
-            if character.attack_movement_locked() || character.ice_locked() {
+            if character.attack_movement_locked() || character.ice_locked() || tethered[index] {
                 *movement = Controls::default();
             }
             if held[index] {

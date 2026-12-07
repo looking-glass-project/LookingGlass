@@ -381,6 +381,7 @@ impl LevelController for Royale {
             .enumerate()
             .filter(|(_, a)| a.spawned)
             .map(|(i, a)| crate::loot::Source {
+                corpse_visible: a.body.health <= 0. && self.rig.visible(&a.body),
                 id: BASE + i,
                 feet: a.body.feet,
                 grade: crate::loot::Grade::Medium,

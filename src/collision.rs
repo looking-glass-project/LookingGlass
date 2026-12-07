@@ -519,6 +519,7 @@ impl World {
         Self::from_bsp_mask(map, 1 | 0x20000)
     }
     fn from_bsp_mask(map: &Bsp, mask: i32) -> Result<Self> {
+        let _stage = crate::frame_profile::load_stage("collision");
         let mut hulls = Vec::new();
         let mut slick = Vec::new();
         let mut sky = Vec::new();

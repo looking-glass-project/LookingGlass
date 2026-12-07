@@ -707,6 +707,7 @@ impl LevelController for Garden {
             .iter()
             .filter(|a| a.enabled)
             .map(|a| crate::loot::Source {
+                corpse_visible: a.health <= 0. && a.visual_scale(&self.data) > 0.,
                 id: BASE + a.id,
                 feet: a.feet,
                 dead: a.health == 0.,
@@ -718,6 +719,7 @@ impl LevelController for Garden {
                     .iter()
                     .filter(|l| l.enabled)
                     .map(|l| crate::loot::Source {
+                        corpse_visible: l.actor.health <= 0. && l.actor.visual_scale() > 0.,
                         id: BASE + l.id,
                         feet: l.actor.feet,
                         dead: l.actor.health <= 0.,

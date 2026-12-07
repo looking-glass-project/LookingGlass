@@ -714,6 +714,7 @@ pub struct Audio {
 }
 impl Audio {
     pub fn new(disabled: bool, capture: Option<PathBuf>) -> Self {
+        let _stage = crate::frame_profile::load_stage("audio_init");
         let monitor = Arc::new(MonitorData::default());
         if capture.is_some() {
             monitor.samples.lock().unwrap().reserve(44100 * 2 * 30);
@@ -770,6 +771,7 @@ impl Audio {
         }
     }
     pub fn load(&mut self, assets: &mut Assets, name: &str, map: &Bsp) {
+        let _stage = crate::frame_profile::load_stage("audio_level");
         self.frontend = None;
         self.stop_voice();
         self.retire_music();

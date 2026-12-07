@@ -128,6 +128,17 @@ fn rewards(a: &mut Assets, map: &Bsp) -> Result<()> {
             ledger.validate()?;
             ensure!(ledger.awarded.len()==wave*2 && ledger.drops.len()==wave*2,
                 "Keep lost or duplicated a personal wave reward");
+            ensure!(ledger.available().count() == (wave - 1) * 2,
+                "Keep released a personal reward before the guard finished disappearing");
+        }
+        for _ in 0..(12 * 120) {
+            k.combat_guards_with(FIXED_DT, &world, Vec3::ZERO, true, None, None);
+        }
+        let retired = k.loot_sources();
+        for ledger in &mut personal {
+            ledger.defeated(&after, &retired, &world);
+            ensure!(ledger.available().count() == wave * 2,
+                "Keep guard never released its personal reward");
         }
     }
     // Version-2 saves written before generations retain their original IDs.

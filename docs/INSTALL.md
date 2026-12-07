@@ -152,3 +152,51 @@ The compiler downloads the locked open-source dependencies. It does not fetch Al
 ```powershell
 .\target\release\looking-glass.exe --data "D:\Games\Alice1\bin\base" --map gvillage
 ```
+
+## Linux x86-64
+
+The experimental Linux build runs under X11 or XWayland. It requires Bash,
+OpenGL, ALSA and OpenSSL 3. Use Ubuntu 22.04 or a compatible newer system.
+Extract your own game files first. The AppImage contains the engine only.
+
+Download the **LookingGlass-Linux-x86_64** artifact from a successful
+[Linux checks run on main](https://github.com/looking-glass-project/LookingGlass/actions/workflows/linux.yml?query=branch%3Amain)
+while signed in to GitHub. Extract the ZIP and run these commands in that folder.
+
+```sh
+sha256sum -c LookingGlass-x86_64.AppImage.sha256
+chmod +x LookingGlass-x86_64.AppImage
+./LookingGlass-x86_64.AppImage
+```
+
+On first launch, select the **Alice1/bin/base** folder containing your PK3 files
+in Zenity or KDialog. Without a chooser, start from a terminal and enter the
+path when prompted. To change it later, run
+`./LookingGlass-x86_64.AppImage --setup "/path/to/Alice1/bin/base"`.
+The launcher checks for the starting map before saving the selection.
+Use `--data <folder>` for a one-time override. The AppImage stores the selection
+in `~/.local/share/looking-glass/private/data-path.txt` and saves in the adjacent
+`saves/` directory. If set, an absolute `XDG_DATA_HOME` replaces `~/.local/share`.
+You can move or replace the AppImage without losing your saves. If FUSE is
+unavailable, run `APPIMAGE_EXTRACT_AND_RUN=1 ./LookingGlass-x86_64.AppImage`.
+
+For a source build, install Rust as specified in Cargo.toml, then run from
+the project root on Ubuntu or Debian:
+
+```sh
+sudo apt install build-essential pkg-config libasound2-dev libssl-dev
+./launch.sh --setup "/path/to/Alice1/bin/base"
+```
+
+The source launcher uses the checkout's `private/` directory. To produce an
+AppImage and checksum in `dist/`, install Python 3 and `squashfs-tools`, then run
+`python3 tools/package_appimage.py`. This builds the locked release and downloads
+the pinned AppImage runtime and its license, verifying both with SHA-256.
+Run `python3 tools/test_appimage.py` to check the package without game data.
+
+Controllers are read through evdev
+(`/dev/input/event*`) with the Xbox 360 layout that Steam Input and the kernel
+`xpad` driver present; under Steam, including Steam Deck Game Mode, enable Steam
+Input for the shortcut. Other pads used without Steam may map buttons differently.
+Known limitations include mouse capture on focus loss and Windows-only automatic
+internet hosting. Co-op requires matching builds, including the target platform.

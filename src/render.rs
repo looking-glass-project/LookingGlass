@@ -335,6 +335,7 @@ pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
         if let Some(material) = cache.borrow().get(&index).and_then(Weak::upgrade) {
             return Ok(material);
         }
+        let _stage = crate::frame_profile::load_stage("world_pipeline_create");
         let fragment = crate::lighting::fragment(&crate::environment::fragment(FRAGMENT));
         let mut uniforms = vec![
             UniformDesc::new("AtlasGrid", UniformType::Float2),
@@ -1145,6 +1146,7 @@ impl Scene {
     /// already built (with the difficulty applied) so that the viewer and a headless route share
     /// one copy of them.
     pub fn from_parts(assets: &mut Assets, name: &str, map: Bsp, world: World) -> Result<Self> {
+        let _stage = crate::frame_profile::load_stage("scene_assembly");
         crate::lighting::set_grid(map.lightgrid.clone());
         crate::entity_light::set_map(&map);
         crate::lighting::load_art(assets)?;

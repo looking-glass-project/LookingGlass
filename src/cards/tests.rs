@@ -32,6 +32,27 @@ fn guard(kind: Kind) -> Guard {
 }
 
 #[test]
+fn airborne_spawn_falls_from_emitter_and_resumes_midair() {
+    let w = floor();
+    let eye = vec3(3000., 0., 48.);
+    for kind in [Kind::Heart, Kind::Spade] {
+        let mut g = Guard::new(kind, Vec3::Z * 200., 0., 1., 17);
+        g.start_airborne();
+        g.place(&w);
+        assert_eq!(g.feet.z, 200.);
+        tick(&mut g, &w, eye, 30);
+        assert!((160. ..190.).contains(&g.feet.z));
+        let mut restored: Guard = serde_json::from_slice(&serde_json::to_vec(&g).unwrap()).unwrap();
+        for _ in 0..100 {
+            tick(&mut g, &w, eye, 1);
+            tick(&mut restored, &w, eye, 1);
+            assert_eq!(g.feet, restored.feet);
+        }
+        assert!(g.feet.z.abs() < 0.2);
+    }
+}
+
+#[test]
 fn coop_nearer_player_in_blind_spot_does_not_hide_visible_partner() {
     for kind in [Kind::Heart, Kind::Spade] {
         let mut g = guard(kind);

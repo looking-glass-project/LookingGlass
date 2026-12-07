@@ -53,6 +53,7 @@ mod gym;
 mod hud;
 mod input;
 mod interaction;
+mod impact_marks;
 mod inventory;
 mod jabberwock;
 mod ladybug;
@@ -590,6 +591,9 @@ fn run() -> Result<()> {
     }
     if o.capture.is_some() && o.frames.is_none() {
         bail!("--capture requires --frames");
+    }
+    if o.frames.is_some() {
+        frame_profile::begin_load();
     }
     let mut assets = Assets::open(&o.data)?;
     if mode == "campaign-playtest" {

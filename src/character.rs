@@ -238,7 +238,33 @@ impl Motion {
     }
 }
 
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+enum DeathPose {
+    Collapse,
+    Fall,
+    Drown,
+}
+
+impl DeathPose {
+    /// alice_torso.st KILLED: DEATH_WATER needs IN_WATER "2" and !ON_FIRE.
+    /// Burning in lava is ON_FIRE: the ordinary DEATH table (`death_clip`), not a fall.
+    fn select(player: &Player, landed: bool) -> Self {
+        let lava = player.immersion.level > 0 && player.immersion.kind == crate::water::Liquid::Lava;
+        if player.immersion.level >= 2 && !lava {
+            Self::Drown
+        } else if !lava
+            && ((landed && player.landing_speed > 550.)
+                || (!player.grounded && !player.swimming && player.velocity.z < -550.))
+        {
+            Self::Fall
+        } else {
+            Self::Collapse
+        }
+    }
+}
+
 struct Animator {
+    death_pose: Option<DeathPose>,
     last_feet: Option<Vec3>,
     last_rope_length: Option<f32>,
     scale: f32,
@@ -268,6 +294,7 @@ struct Animator {
 impl Animator {
     fn snapshot(&self) -> AnimatorSave {
         AnimatorSave {
+            death_pose: self.death_pose,
             last_feet: self.last_feet,
             last_rope_length: self.last_rope_length,
             motion: self.motion,
@@ -285,6 +312,7 @@ impl Animator {
     }
     fn restore(&mut self, s: &AnimatorSave) {
         self.death_clip = if s.death_clip < CLIPS.len() { s.death_clip } else { DEATH_FAINT };
+        self.death_pose = s.death_pose.filter(|_| s.motion == Motion::Death);
         self.last_feet = s.last_feet;
         self.last_rope_length = s.last_rope_length;
         self.sound_span = None;
@@ -304,6 +332,7 @@ impl Animator {
     fn new(clips: Vec<Animation>) -> Self {
         let pose = clips[6].sample(0., true);
         Self {
+            death_pose: None,
             last_feet: None,
             last_rope_length: None,
             scale: 1.,
@@ -329,6 +358,7 @@ impl Animator {
         }
     }
     fn reset(&mut self, player: &Player) {
+        self.death_pose = None;
         self.last_feet = Some(player.feet);
         self.last_rope_length = rope_length(player);
         self.sound_clip = None;
@@ -425,7 +455,7 @@ impl Animator {
         } else {
             Motion::Idle
         };
-        if next != self.motion || jump || land {
+        if next != self.motion || ((jump || land) && next != Motion::Death) {
             self.previous.clone_from(&self.pose);
             self.previous_offset = self.offset;
             self.transition = 0.;
@@ -440,18 +470,13 @@ impl Animator {
                 (Some(_), Some(_)) if self.motion == Motion::Hang => 44,
                 (h, _) => h.as_ref().map_or(26, |h| h.clip()),
             },
-            Motion::Death => {
-                // alice_torso.st KILLED: DEATH_WATER needs IN_WATER "2" and !ON_FIRE.
-                // Burning in lava is ON_FIRE: the ordinary DEATH table, not a fall.
-                let lava = player.immersion.level > 0 && player.immersion.kind == crate::water::Liquid::Lava;
-                if player.immersion.level >= 2 && !lava {
-                    18
-                } else if !player.grounded && !lava {
-                    17
-                } else {
-                    self.death_clip
-                }
-            }
+            // A hit can clear grounded for a single tick. Choose once so
+            // subsequent knockback or landing cannot restart the animation.
+            Motion::Death => match self.death_pose.get_or_insert_with(|| DeathPose::select(player, land)) {
+                DeathPose::Collapse => self.death_clip,
+                DeathPose::Fall => 17,
+                DeathPose::Drown => 18,
+            },
             Motion::Rope => match player
                 .rope
                 .as_ref()
@@ -1777,6 +1802,8 @@ impl Snapshot {
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct AnimatorSave {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    death_pose: Option<DeathPose>,
     #[serde(default)]
     last_feet: Option<Vec3>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3429,6 +3456,36 @@ mod tests {
         a.update(0.1, &p, false);
         assert_eq!(a.motion, Motion::Idle);
     }
+    #[test]
+    fn fatal_knockback_is_not_a_fall_and_landing_does_not_replay_death() {
+        let mut a = animator();
+        let mut p = Player::new(Vec3::ZERO);
+        p.grounded = true;
+        p.knockback(Vec3::Z * 120.);
+        a.motion = Motion::Death;
+        a.update(0.1, &p, false);
+        assert_eq!(a.sound_clip, Some(16));
+        let saved = serde_json::to_vec(&a.snapshot()).unwrap();
+        a.restore(&serde_json::from_slice(&saved).unwrap());
+        p.landings += 1;
+        p.landing_speed = 800.;
+        p.grounded = true;
+        a.update(0.1, &p, false);
+        assert_eq!(a.sound_clip, Some(16));
+        assert!(a.time > 0.15);
+        a.reset(&p);
+        p.landings += 1;
+        a.motion = Motion::Death;
+        a.update(0.1, &p, false);
+        assert_eq!(a.sound_clip, Some(17));
+        a.reset(&p);
+        p.immersion.level = 3;
+        p.breath.submerged = p.breath.capacity();
+        a.motion = Motion::Death;
+        a.update(0.1, &p, false);
+        assert_eq!(a.sound_clip, Some(18));
+    }
+
     #[test]
     fn death_finishes_once_and_respawn_clears_the_pose() {
         let mut a = animator();

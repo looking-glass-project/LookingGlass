@@ -590,7 +590,7 @@ impl Arena for Route {
             .loot
             .get(&self.visit)
             .into_iter()
-            .flat_map(|l| l.drops.iter())
+            .flat_map(|l| l.available())
             .map(|d| (d.id, d.origin, format!("drop:{}:{}", self.visit, d.id)))
             .collect()
     }

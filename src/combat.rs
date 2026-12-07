@@ -512,6 +512,19 @@ pub struct Guard {
     rng: u32,
 }
 impl Guard {
+    pub fn body_scale(&self, death_duration: f32) -> f32 {
+        let fade = if self.frozen {
+            (2.5 - self.time).clamp(0., 1.)
+        } else if self.cut {
+            1. - self.dismember.fade()
+        } else if self.health <= 0. {
+            (death_duration - self.time).clamp(0., 1.)
+        } else {
+            1.
+        };
+        self.scale * fade
+    }
+
     pub fn validate_save(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             (0. ..=crate::electric::LIFE).contains(&self.electric),
@@ -1049,6 +1062,8 @@ impl Bolt {
         !t.start_solid && t.fraction >= 1. && self.age < 5.
     }
 }
+pub(crate) mod ground;
+
 /// Local steering only: checked headroom, body clearance and support under all four corners.
 fn walk(world: &World, feet: Vec3, delta: Vec3, scale: f32) -> Vec3 {
     let half = vec3(24., 24., 40.) * scale;
@@ -1091,6 +1106,26 @@ pub(crate) fn walk_body_slope(
     corners: bool,
     min_normal: f32,
 ) -> Vec3 {
+    walk_body_supported(world, feet, delta, half, allowed, step, corners, min_normal, 36.)
+}
+/// The ordinary 16-unit step, with the corner support probe depth chosen by the caller.
+pub(crate) fn step_supported(
+    world: &World, feet: Vec3, delta: Vec3, half: Vec3, allowed: i32, support_depth: f32,
+) -> Vec3 {
+    walk_body_supported(world, feet, delta, half, allowed, 16., true, 0.65, support_depth)
+}
+#[allow(clippy::too_many_arguments)]
+fn walk_body_supported(
+    world: &World,
+    feet: Vec3,
+    delta: Vec3,
+    half: Vec3,
+    allowed: i32,
+    step: f32,
+    corners: bool,
+    min_normal: f32,
+    support_depth: f32,
+) -> Vec3 {
     let lift = Vec3::Z * step;
     let center = feet + Vec3::Z * (half.z + 0.1);
     let up = world.sweep(center, center + lift, half);
@@ -1117,8 +1152,15 @@ pub(crate) fn walk_body_slope(
     for x in [-half.x + 1., half.x - 1.].into_iter().filter(|_| corners) {
         for y in [-half.y + 1., half.y - 1.] {
             let p = next + vec3(x, y, 2.);
-            let support = world.sweep(p, p - Vec3::Z * 36., Vec3::ZERO);
+            // A zero-width ray on a shared brush edge misses both treads.
+            let pad = if support_depth > 18. { crate::collision::SKIN } else { 0. };
+            let support = world.sweep(p, p - Vec3::Z * support_depth, vec3(pad, pad, 0.));
             if support.start_solid || support.fraction >= 1. || support.normal.z < min_normal {
+                return feet;
+            }
+            if support.fraction * support_depth > 18.
+                && world.liquid_at(p - Vec3::Z * (support.fraction * support_depth - 2.)) & !allowed != 0
+            {
                 return feet;
             }
         }

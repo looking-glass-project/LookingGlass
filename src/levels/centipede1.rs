@@ -558,6 +558,7 @@ impl LevelController for Flora {
             .iter()
             .filter(|s| s.ant.enabled)
             .map(|s| crate::loot::Source {
+                corpse_visible: s.ant.health <= 0. && s.ant.visual_scale(&self.data) > 0.,
                 id: BASE + s.ant.id,
                 feet: s.ant.feet,
                 dead: s.ant.health == 0.,

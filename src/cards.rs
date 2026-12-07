@@ -199,6 +199,11 @@ impl Guard {
             half,
         }
     }
+    /// Triggered airborne spawns start at the emitter. The ordinary fixed
+    /// step handles the fall, including a save made partway through it.
+    pub fn start_airborne(&mut self) {
+        self.placed = true;
+    }
     pub fn place(&mut self, world: &World) {
         if self.placed {
             return;
@@ -643,7 +648,7 @@ impl Guard {
                     );
                     let moved = (self.feet - before).truncate().length_squared() > 0.0001;
                     for angle in if moved { &[][..] } else { &[0., 0.65, -0.65, 1.1, -1.1][..] } {
-                        let next = combat::walk_body(
+                        let next = combat::ground::walk(
                             world,
                             self.feet,
                             Quat::from_rotation_z(*angle) * dir * stride,

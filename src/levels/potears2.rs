@@ -632,6 +632,7 @@ impl LevelController for PoolTwo {
             .guards
             .iter()
             .map(|g| Source {
+                corpse_visible: g.health <= 0. && g.visual_scale(&self.data) > 0.,
                 id: guards::BASE + g.id,
                 feet: g.feet,
                 dead: g.health == 0.,

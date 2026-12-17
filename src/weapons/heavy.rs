@@ -65,6 +65,9 @@ impl Shot {
                 ),
         }
     }
+    pub fn life_time(&self) -> f64 {
+        self.life()
+    }
     fn life(&self) -> f64 {
         if self.kind == Kind::Cannon {
             5.

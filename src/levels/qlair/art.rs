@@ -87,6 +87,17 @@ impl Art {
                 particles.insert(name.into(), p);
             }
         }
+        for clip in ["left", "right"] {
+            if let Some(p) = crate::particles::Attached::load_clip_bursts(
+                a,
+                "fx_queen1_sphere",
+                Some(clip),
+                0.05,
+                &specs,
+            )? {
+                particles.insert(format!("fx_queen1_sphere_{clip}"), p);
+            }
+        }
         for model in o.data.projectiles.keys() {
             let name = model.trim_end_matches(".tik");
             ensure!(
@@ -578,6 +589,32 @@ impl LevelArt for Art {
                     camera,
                     atmosphere,
                 );
+                // Queen1Attack switches the sphere to `left`/`right` 0.1 s after the capture:
+                // a 100-particle inward burst.
+                let toss = o.tele_prep() + 1.666 + 0.1;
+                if matches!(s.attack, battle::Attack::SlamLeft | battle::Attack::SlamRight)
+                    && s.attack_time >= toss
+                {
+                    let key = if s.attack == battle::Attack::SlamRight {
+                        "fx_queen1_sphere_right"
+                    } else {
+                        "fx_queen1_sphere_left"
+                    };
+                    let (target, t) = (s.attack_target, s.attack_time - toss);
+                    if let Some(burst) = self.particles.get_mut(key) {
+                        burst.draw(
+                            t,
+                            1.,
+                            |_, _| Transform {
+                                translation: target + Vec3::Z * 32.,
+                                rotation: Quat::IDENTITY,
+                            },
+                            |_, _, _| true,
+                            camera,
+                            atmosphere,
+                        );
+                    }
+                }
             }
         }
     }

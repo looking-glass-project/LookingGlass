@@ -33,12 +33,19 @@ pub(crate) const BLEND_COUNT: usize = 109;
 const VERTEX: &str = r#"#version 100
 attribute vec3 position; attribute vec2 texcoord; attribute vec4 color0; attribute vec4 normal;
 uniform mat4 Model; uniform mat4 Projection;
-varying highp vec2 uv; varying highp vec3 lm; varying lowp vec4 color; varying highp vec3 worldPosition;
-void main(){worldPosition=(Model*vec4(position,1.0)).xyz; gl_Position=Projection*vec4(worldPosition,1.0);uv=texcoord;lm=normal.xyz;color=color0/255.0;}
+varying highp vec2 uv; varying highp vec3 lm; varying lowp vec4 color; varying highp vec3 worldPosition; varying highp vec3 faceNormal;
+// normal.w carries the surface normal octahedrally packed as u*4096+v+1 (0: unknown).
+vec3 unpackNormal(float w){
+ if(w<0.5)return vec3(0.0);
+ float c=w-1.0;float v=mod(c,4096.0);float u=floor(c/4096.0);
+ vec2 e=vec2(u,v)/4095.0*2.0-1.0;vec3 n=vec3(e.x,e.y,1.0-abs(e.x)-abs(e.y));
+ if(n.z<0.0){vec2 s=vec2(n.x>=0.0?1.0:-1.0,n.y>=0.0?1.0:-1.0);n.xy=(1.0-abs(n.yx))*s;}
+ return normalize(n);}
+void main(){worldPosition=(Model*vec4(position,1.0)).xyz; gl_Position=Projection*vec4(worldPosition,1.0);uv=texcoord;lm=normal.xyz;color=color0/255.0;faceNormal=(Model*vec4(unpackNormal(normal.w),0.0)).xyz;}
 "#;
 const FRAGMENT: &str = r#"#version 100
 precision mediump float;
-varying highp vec2 uv; varying highp vec3 lm; varying lowp vec4 color;
+varying highp vec2 uv; varying highp vec3 lm; varying lowp vec4 color; varying highp vec3 faceNormal;
 uniform sampler2D Texture; uniform sampler2D LightAtlas; uniform vec2 AtlasGrid;
 uniform sampler2D SkyBackdrop; uniform vec2 SkySize; uniform float SkyFade;
 uniform float Fullbright; uniform float Lit; uniform float ClampUV; uniform float Cutout; uniform vec4 Gain; uniform float FogMode;
@@ -53,12 +60,16 @@ void main(){
  float alpha=diffuse.a*Gain.a*color.a;
  if((Cutout>0.5&&Cutout<1.5&&alpha<=0.0)||(Cutout>1.5&&Cutout<2.5&&alpha<0.5)||(Cutout>2.5&&Cutout<3.5&&alpha>=0.5)||(Cutout>3.5&&Cutout<4.5&&alpha<0.35))discard;
  if((Cutout>4.5&&Cutout<5.5&&alpha<CutoutReference)||(Cutout>5.5&&Cutout<6.5&&alpha<=CutoutReference)||(Cutout>6.5&&Cutout<7.5&&alpha>=CutoutReference)||(Cutout>7.5&&alpha>CutoutReference))discard;
- vec3 lighting=max(color.rgb,vec3(0.18));
- if(lm.z>0.5&&FxModel<0.5){float index=floor(lm.z-1.0+0.1);vec2 tile=vec2(mod(index,AtlasGrid.x),floor(index/AtlasGrid.x));vec2 sampleUV=(tile+clamp(lm.xy,vec2(0.5/128.0),vec2(127.5/128.0)))/AtlasGrid;lighting=min(vec3(1.0),texture2D(LightAtlas,sampleUV).rgb*2.0);}
+ vec3 lighting=color.rgb;
+ if(lm.z>0.5&&FxModel<0.5){float index=floor(lm.z-1.0+0.1);vec2 tile=vec2(mod(index,AtlasGrid.x),floor(index/AtlasGrid.x));vec2 sampleUV=(tile+clamp(lm.xy,vec2(0.5/128.0),vec2(127.5/128.0)))/AtlasGrid;lighting=min(vec3(1.0),texture2D(LightAtlas,sampleUV).rgb);}
  vec3 rgb=diffuse.rgb*mix(vec3(1.0),lighting,Lit*(1.0-Fullbright))*Gain.rgb;
  if(FxModel>0.5&&Lit<0.5)rgb*=color.rgb;
- rgb+=diffuse.rgb*dynamicLight(worldPosition)*Gain.rgb;
+// Models take dlights only through the per-vertex entity light (alice.exe FUN_004a6640 + FUN_00498db0).
+ if(dot(faceNormal,faceNormal)>0.5)rgb+=rgb*projectedFlat(worldPosition,faceNormal);
  if(FxAppearance.z>1.5)rgb=mix(rgb,rgb*vec3(0.65,1.15,0.7),0.6);else if(FxAppearance.z>0.5)rgb=mix(rgb,rgb*vec3(1.3,0.55,0.4),0.6);
+ // Additive dlights composite over the lit surface as src*(1-dst)+dst, independent of the
+ // surface colour, as the original projected-light pass does with state 0x824.
+ rgb+=additiveLight(worldPosition,faceNormal)*(1.0-clamp(rgb,0.0,1.0));
  // Multiplicative actor layers fade toward their neutral blend colour.
  if(FxAppearance.w>0.0)rgb=mix(rgb,vec3(1.0),FxAppearance.w);else if(FxAppearance.w<0.0)rgb=mix(rgb,vec3(0.5),-FxAppearance.w);
  if(FogMode>3.5){
@@ -76,13 +87,32 @@ void main(){
  }
  gl_FragColor=vec4(rgb,alpha);
 }"#;
+/// Octahedral surface normal as `u * 4096 + v + 1` (exact in an f32), 0 when unknown; the
+/// vertex shader unpacks it for the additive dlight lobe.
+fn pack_normal(n: Vec3) -> f32 {
+    let n = n.normalize_or_zero();
+    if n == Vec3::ZERO {
+        return 0.;
+    }
+    let mut e = vec2(n.x, n.y) / (n.x.abs() + n.y.abs() + n.z.abs());
+    if n.z < 0. {
+        let sign = |v: f32| if v >= 0. { 1. } else { -1. };
+        e = (Vec2::ONE - vec2(e.y.abs(), e.x.abs())) * vec2(sign(e.x), sign(e.y));
+    }
+    let q = |v: f32| ((v * 0.5 + 0.5) * 4095.).round().clamp(0., 4095.) as u32;
+    (q(e.x) * 4096 + q(e.y) + 1) as f32
+}
 struct Layer {
     spec: Stage,
     textures: Vec<Texture2D>,
     material: usize,
     lit: bool,
+    /// Baked uv and colour for a layer that never changes (offset the vertices were posed at).
+    cache: Option<(Vec3, Vec<(Vec2, [u8; 4])>)>,
 }
 struct Batch {
+    /// Offset at which a pose-free batch's vertex positions are already written.
+    posed: Option<Vec3>,
     face_side: crate::materials::FaceSide,
     motion: Option<crate::sky_sequence::Motion>,
     full_indices: Vec<u16>,
@@ -128,6 +158,9 @@ pub struct DrawStats {
     pub culled: usize,
     pub triangles: usize,
     pub detail_saved: usize,
+    pub verts: usize,
+    pub uncullable: usize,
+    pub layers: usize,
 }
 struct Part {
     face: usize,
@@ -416,6 +449,7 @@ fn load_layers(
         }
         let lit = index == 0 && !spec.is_some_and(|s| s.unlit) && (lightmapped || !stage.identity);
         layers.push(Layer {
+cache: None,
             material: blend_index(stage.blend)
                 + if stage.depth_equal && index > 0 {
                     BLEND_COUNT
@@ -561,7 +595,19 @@ fn draw_batch(
         }
     }
     context.stats.triangles += batch.mesh.indices.len() / 3 * batch.layers.len();
+    context.stats.verts += batch.mesh.vertices.len();
+    context.stats.layers += batch.layers.len();
+    if !can_cull { context.stats.uncullable += 1; }
+    let pose_free = batch.animation.is_none()
+        && batch.deforms.is_empty()
+        && batch.motion.is_none()
+        && transform.is_none();
+    let posed = pose_free && batch.posed == Some(offset);
+    batch.posed = pose_free.then_some(offset);
     for (j, (v, base)) in batch.mesh.vertices.iter_mut().zip(&batch.base).enumerate() {
+        if posed {
+            break;
+        }
         // Billboards use source UV corners to build geometry. Animated layer
         // UVs from the previous frame must not move or rotate those corners.
         v.uv = base.uv;
@@ -638,18 +684,43 @@ fn draw_batch(
         batch.mesh.indices = triangles.into_iter().flatten().collect();
     }
     let mut queued = Vec::new();
-    for layer in &batch.layers {
+    let transparent = batch.transparent();
+    for layer in &mut batch.layers {
         let material = &materials[layer.material];
-        for (j, (v, base)) in batch.mesh.vertices.iter_mut().zip(&batch.base).enumerate() {
-            let mut n = batch.normals[j];
-            for deform in &batch.deforms {
-                n = deform.normal(base.position, n, time);
+        let needs_normal = layer.spec.environment || layer.spec.dot_alpha.is_some();
+        let constant = pose_free
+            && !batch.sky
+            && layer.spec.mods.is_empty()
+            && !layer.spec.environment
+            && layer.spec.dot_alpha.is_none();
+        let baked = constant
+            && layer.cache.as_ref().is_some_and(|(o, c)| *o == offset && c.len() == batch.mesh.vertices.len());
+        if baked {
+            if let Some((_, cache)) = &layer.cache {
+                for (v, (uv, color)) in batch.mesh.vertices.iter_mut().zip(cache) {
+                    v.uv = *uv;
+                    v.color = *color;
+                }
             }
-            let n = batch
-                .motion
-                .as_ref()
-                .map_or(n, |m| m.normal(n, time));
-            let normal = transform.map_or(n, |(_, _, r)| *r * n);
+        }
+        for (j, (v, base)) in batch.mesh.vertices.iter_mut().zip(&batch.base).enumerate() {
+            if baked {
+                break;
+            }
+            // Only environment mapping and view-dependent alpha read the normal.
+            let normal = if needs_normal {
+                let mut n = batch.normals[j];
+                for deform in &batch.deforms {
+                    n = deform.normal(base.position, n, time);
+                }
+                let n = batch
+                    .motion
+                    .as_ref()
+                    .map_or(n, |m| m.normal(n, time));
+                transform.map_or(n, |(_, _, r)| *r * n)
+            } else {
+                Vec3::Z
+            };
             let uv = if batch.sky && !batch.portal {
                 let ray = (v.position - camera).normalize_or_zero();
                 // Infinite, curved cloud projection; no translation with player motion.
@@ -666,8 +737,11 @@ fn draw_batch(
                     base.color[3],
                 )) as u8;
         }
+        if constant && !baked {
+            layer.cache = Some((offset, batch.mesh.vertices.iter().map(|v| (v.uv, v.color)).collect()));
+        }
         batch.mesh.texture = Some(layer.textures[layer.spec.frame(time)].clone());
-        if crate::render_fx::active() && batch.transparent() && !backdrop && !batch.sky {
+        if crate::render_fx::active() && transparent && !backdrop && !batch.sky {
             if let Ok(mut pass) = crate::render_fx::pass(
                 selected_mesh(
                     &batch.mesh,
@@ -685,9 +759,8 @@ fn draw_batch(
         }
         material.set_uniform("FxModel", 0_f32);
         material.set_uniform("FxAppearance", Vec4::ZERO);
-        crate::lighting::apply(
+        crate::lighting::apply_world(
             material,
-            false,
             crate::render_fx::active() && layer.lit && !backdrop && !batch.sky,
         );
         material.set_uniform(
@@ -1051,6 +1124,9 @@ impl Scene {
         self.stats.culled += context.stats.culled;
         self.stats.triangles += context.stats.triangles;
         self.stats.detail_saved += context.stats.detail_saved;
+        self.stats.verts += context.stats.verts;
+        self.stats.uncullable += context.stats.uncullable;
+        self.stats.layers += context.stats.layers;
     }
     pub fn load(assets: &mut Assets, name: &str) -> Result<Self> {
         Self::load_for(assets, name, Default::default())
@@ -1071,6 +1147,8 @@ impl Scene {
     /// one copy of them.
     pub fn from_parts(assets: &mut Assets, name: &str, map: Bsp, world: World) -> Result<Self> {
         let _stage = crate::frame_profile::load_stage("scene_assembly");
+        crate::lighting::set_grid(map.lightgrid.clone());
+        crate::entity_light::set_map(&map);
         crate::lighting::load_art(assets)?;
         let specs = texture::read_materials(assets)?;
         let atmosphere = Atmosphere::load(assets, name, &map, &specs)?;
@@ -1193,6 +1271,7 @@ impl Scene {
                     )?;
                     if sky && portal && sky_origin.is_some() {
                         layers = vec![Layer {
+cache: None,
                             spec: Stage {
                                 blend: Blend::Invisible,
                                 ..Default::default()
@@ -1204,6 +1283,7 @@ impl Scene {
                     }
                     let i = batches.len();
                     batches.push(Batch {
+posed: None,
                         face_side: crate::materials::FaceSide::Both,
                         motion: None,
                         full_indices: Vec::new(),
@@ -1251,7 +1331,7 @@ impl Scene {
                         v.light_uv.x,
                         v.light_uv.y,
                         (surface.lightmap + 1).max(0) as f32,
-                        0.,
+                        pack_normal(v.normal),
                     ),
                 }));
                 batch
@@ -1283,6 +1363,7 @@ impl Scene {
             let vertices = shape.vertices(rope.origin, Quat::IDENTITY);
             let count = vertices.len();
             batches.push(Batch {
+posed: None,
                 face_side: crate::materials::FaceSide::Both,
                 motion: None,
                 full_indices: Vec::new(),
@@ -1301,6 +1382,7 @@ impl Scene {
                 sky: false,
                 portal: false,
                 layers: vec![Layer {
+cache: None,
                     spec: Stage::default(),
                     textures: vec![image],
                     material: 0,
@@ -1364,6 +1446,7 @@ impl Scene {
                     *n = n.normalize_or_zero();
                 }
                 let batch = Batch {
+posed: None,
                     face_side: if placement.sky {
                         spec.map_or(crate::materials::FaceSide::Front, |s| s.face_side)
                     } else {
@@ -1711,6 +1794,9 @@ impl Scene {
         self.stats.culled += context.stats.culled;
         self.stats.triangles += context.stats.triangles;
         self.stats.detail_saved += context.stats.detail_saved;
+        self.stats.verts += context.stats.verts;
+        self.stats.uncullable += context.stats.uncullable;
+        self.stats.layers += context.stats.layers;
     }
 }
 
@@ -1791,6 +1877,7 @@ pub async fn check_layers(scene: &Scene) -> Result<()> {
         })
         .collect::<Vec<_>>();
         let mut b = Batch {
+posed: None,
             face_side: crate::materials::FaceSide::Both,
             motion: None,
             full_indices: vec![0, 1, 2, 0, 2, 3],
@@ -1811,6 +1898,7 @@ pub async fn check_layers(scene: &Scene) -> Result<()> {
                 texture: None,
             },
             layers: vec![Layer {
+cache: None,
                 textures: vec![Texture2D::from_rgba8(1, 1, &rgba)],
                 spec: Stage {
                     blend: blend_mode,

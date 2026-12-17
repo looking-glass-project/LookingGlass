@@ -549,7 +549,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
     let mut weapon_buttons = crate::weapon_rules::Buttons::default();
     weapon_buttons.block();
     preferences.display();
-    escape_menu.backdrop();
+    escape_menu.launch_backdrop();
     ui.toast("Opening Wonderland...", screen_height() - 70.);
     next_frame().await;
     let saves_enabled = !(options.npc_preview
@@ -636,6 +636,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         stats.weapon_summary()
     );
     let mut hud = Hud::load(&mut assets)?;
+    let mut drug = crate::drugview::DrugView::load(&mut assets)?;
     if options.hud_preview {
         hud.announce("HUD preview / sample resources and all toys");
     }
@@ -707,7 +708,15 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
     level_art.prepare(&mut assets, &scene, &interactions, true)?;
     let mut third_person = true;
     let mut follow_camera = crate::camera::Follow::default();
+    let mut idle_view = crate::camera::IdleView::default();
+    let mut bite_view = crate::camera::Bite::default();
     let mut camera_handoff = crate::camera::Handoff::default();
+    let frozen_orbit = crate::camera::FrozenOrbit::load(&mut assets)?;
+    let mut blood = crate::blood::Blood::default();
+    let mut blood_visit = String::new();
+    let mut blood_sanity = f32::MAX;
+    let mut blood_skip = false;
+    let blood_specs = crate::texture::read_materials(&mut assets)?;
     let mut rail_camera = crate::camera::Follow::default();
     let mut clock = FixedClock::default();
     let mut recovery = Recovery::default();
@@ -774,6 +783,8 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         ($restored:expr) => { apply_loaded!($restored, true) };
         ($restored:expr, $pause:expr) => {{
             let r = $restored;
+            // The script thread behind DrugFade dies with a load/restore, as in the original.
+            drug.clear();
             let level = r.game.level()?.clone();
             current = maps
                 .iter()
@@ -889,6 +900,8 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         let interval_start = crate::frame_profile::interval_start();
         crate::ui_probe::screen(if paused { "solo-paused" } else { "solo-play" }, &[], "");
         let mut frame_profile = crate::frame_profile::span("frame_cpu");
+        let frame_started = std::time::Instant::now();
+        let mut loop_span = crate::frame_profile::span("loop_input");
         input.update(&preferences, window_focused());
         let overlay_before = menu || inventory_menu || console.open || paused;
         let context_before = (menu, inventory_menu, console.open, paused);
@@ -1028,9 +1041,11 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         let dt = elapsed.clamp(0., 0.05);
         let world_dt = stats.powers.world_dt(dt);
         let power_before = stats.active_power().map(|(k, _)| k);
+        let pre_loot = crate::frame_profile::span("pre_loot");
         let loot_visit = save::visit_key(&maps[current], entry_spawn.as_deref());
         let mut loot_before = interactions.loot_sources();
         loot_before.extend(npcs.loot_sources());
+        drop(pre_loot);
         let focused = window_focused();
         if !focused && was_focused {
             paused = true;
@@ -1044,8 +1059,13 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         // order when typing/pasting delivers several characters in one frame.
         let mut chars = std::iter::from_fn(get_char_pressed).collect::<Vec<_>>();
         chars.reverse();
+        // L3 + R3 + R1 (held together, one of them newly pressed) opens the controller console.
+        let pad_combo = focused
+            && ["L Stick", "R Stick", "RB"].iter().all(|b| input.pad_held(b))
+            && ["L Stick", "R Stick", "RB"].iter().any(|b| input.pad_pressed(b));
         let toggle_console = focused
             && (is_key_pressed(KeyCode::GraveAccent)
+                || pad_combo
                 || chars.iter().any(|c| matches!(c, '`' | '~' | '\u{00ac}')));
         let console_input = console.open || toggle_console;
         let mut console_map = if let Some(choice) = chapter_requested.take() {
@@ -1092,8 +1112,13 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
             (focused && !console_input && input.key(&preferences, KeyCode::F9, true))
                 .then_some(Slot::Quick);
         let mut autosave_requested = false;
-        if toggle_console || (console.open && focused && input.ui(KeyCode::Escape)) {
+        if toggle_console || (console.open && focused && input.ui(KeyCode::Escape) && !console.pad_back()) {
             console.open = !console.open;
+            console.pad_mode = false;
+            if console.open && pad_combo {
+                let items = crate::console::gameplay::items(&assets);
+                console.open_pad(&maps, &items);
+            }
             menu = false;
             inventory_menu = false;
             help_until = 0.;
@@ -1101,7 +1126,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
             input.suppress();
         }
         if console.open && focused {
-            if let Some(command) = console.input(&chars) {
+            if let Some(command) = if console.pad_mode { console.pad_input(&input) } else { console.input(&chars) } {
                 use crate::console::Command;
                 match command {
                     Err(message) => console.print(message),
@@ -1112,7 +1137,8 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                         );
                         console.print("wuss  give all|weapons|health|will|<item.tik>  itemlist");
                         console.print("health <number>  cg_cameradist -45 (first person) / 128 (third person)");
-                        console.print("cheshire  quit");
+                        console.print("cheshire  drugfade  quit");
+                        console.print("Controller: L3 + R3 + R1 opens a command menu (D-pad, Cross select, Circle back).");
                         console
                             .print("save / F5  quick save    load / F9  quick load    load auto");
                         console.print("Map starts a fresh visit. While alive, restart recovers the entrance. After death, retry restores the last save or visit start.");
@@ -1215,6 +1241,10 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                     Ok(Command::Noclip) => {
                         console_fly = true;
                     }
+                    Ok(Command::DrugFade) => {
+                        drug.start();
+                        console.print("DrugFade started".to_string());
+                    }
                     Ok(Command::God) => {
                         stats.god = !stats.god;
                         console.print(format!("God mode {}", if stats.god { "ON" } else { "OFF" }));
@@ -1266,6 +1296,25 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                                 "third person"
                             } else {
                                 "first person"
+                            }
+                        ));
+                    }
+                    Ok(Command::LockStrafe(value)) => {
+                        if let Some(value) = value {
+                            preferences.lock_strafe = value;
+                            if let Err(e) = preferences.save() {
+                                console.print(format!(
+                                    "Applied; settings could not be saved: {e}"
+                                ));
+                            }
+                        }
+                        console.print(format!(
+                            "cg_lockstrafe {} ({})",
+                            u8::from(preferences.lock_strafe),
+                            if preferences.lock_strafe {
+                                "body follows the view, native"
+                            } else {
+                                "free third-person turning"
                             }
                         ));
                     }
@@ -1506,6 +1555,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         if let Some(s) = &mut interactions.school {
             s.sync_inventory(&mut stats);
         }
+        let pre_skip = crate::frame_profile::span("pre_skip");
         let in_transport = interactions.duchess.as_ref().is_some_and(|d| d.cinematic())
             || interactions.scripted()
             || interactions.school.as_ref().is_some_and(|s| {
@@ -1568,6 +1618,8 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                 hud.announce("Scene skipped");
             }
         }
+        drop(pre_skip);
+        let pre_move = crate::frame_profile::span("pre_move");
         // A failed attempt must roll the entire world back with Alice. Do this
         // before the live transport guard: dying during a ride must remain retryable.
         if saves_enabled && !stats.alive() && (recover || restart || console_restart) {
@@ -1853,6 +1905,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                     pitch.sin(),
                 );
                 use crate::interaction::friendly::{use_owner, UseOwner};
+                let pre_prompts = crate::frame_profile::span("pre_prompts");
                 let shared_rope = player.rope_prompt(&scene.world).is_some();
                 let world_rope = interactions
                     .pandemonium
@@ -1870,6 +1923,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                         .prompt(&scene.world, player.eye(), aim)
                         .is_some(),
                 );
+                drop(pre_prompts);
                 let use_pressed = pressed(KeyCode::E);
                 advance_dialogue = use_pressed && owner == UseOwner::Dialogue;
                 let mut events = interaction::Events::default();
@@ -1881,6 +1935,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                         }
                     }
                 }
+                let pre_interact = crate::frame_profile::span("pre_interact");
                 events.merge(interactions.update(
                     world_dt,
                     &scene.map,
@@ -1889,6 +1944,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                     aim,
                     use_pressed && owner == UseOwner::World,
                 )?);
+                drop(pre_interact);
                 if events.damage > 0. {
                     stats.damage(events.damage);
                     hud.announce("Hazard / Sanity lost");
@@ -1948,6 +2004,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                     use_pressed: use_pressed
                         && matches!(owner, UseOwner::SharedRope | UseOwner::Traversal),
                     wish: wish.clamp_length_max(1.),
+                    view: if alice.lock_strafe { flat } else { Vec2::ZERO },
                     swim: movement.clamp_length_max(1.),
                     rise: f32::from(held(KeyCode::Space)) - f32::from(held(KeyCode::LeftControl)),
                     jump: !overlay_before && pressed(KeyCode::Space),
@@ -1972,9 +2029,10 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                         control = Controls::default();
                         player.velocity = Vec3::ZERO;
                     }
-                    if alice.attack_movement_locked() {
+                    if alice.attack_movement_locked() || alice.glass_performing() {
                         control = Controls::default();
                     }
+                    let _pre_clock = crate::frame_profile::span("pre_clock");
                     if tether.is_some() {
                         control = Controls::default();
                         player.velocity = Vec3::Z * player.velocity.z;
@@ -2003,6 +2061,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                 }
                 let liquid_damage = std::mem::take(&mut player.liquid_damage);
                 stats.damage(liquid_damage);
+                blood_skip |= liquid_damage > 0.;
                 if player.breath.hits != before_drowning {
                     audio.world_effect("sound/character/alice/choke1.wav");
                 }
@@ -2026,7 +2085,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                 }
                 hints.sync(&interactions);
                 hints.observe(before_feet, player.feet);
+                let pre_triggers = crate::frame_profile::span("pre_triggers");
                 let events = interactions.triggers(dt, before_feet, player.feet);
+                drop(pre_triggers);
                 for event in &events.story {
                     story.trigger(event);
                 }
@@ -2096,6 +2157,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         } else {
             clock.pause();
         }
+        drop(pre_move);
         let story_active = !paused
             && !menu
             && !inventory_menu
@@ -2103,6 +2165,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
             && focused
             && !flying
             && stats.alive();
+        loop_span = crate::frame_profile::span("loop_story");
         hints.sync(&interactions);
         if (summon_cat || (story_active && pressed(KeyCode::C))) && !in_transport {
             let outcome = if !stats.alive() || flying {
@@ -2351,6 +2414,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                 }
             }
         }
+        loop_span = crate::frame_profile::span("loop_player");
         if !paused && !menu && !inventory_menu && !console_input && focused && stats.alive() {
             environment_clock += world_dt;
             steam.animate(environment_clock);
@@ -2362,6 +2426,10 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                 steam.stop();
             }
             steam.sync(&interactions.event_world);
+            if let Some(d) = &interactions.duchess {
+                let (ids, on) = d.hearth_emitters();
+                steam.script_group(&ids, on);
+            }
             if let Some(v) = &interactions.village {
                 v.place_particles(&mut steam);
             }
@@ -2373,7 +2441,13 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         }
         // Scene controllers may finish during movement, dialogue or boss updates.
         // Resolve the handoff once, after all three, before animation/aim/rendering.
+        // The looking-glass pose is its own camera shot: it must not hand off (and cancel
+        // the clip) mid-way, and its end must keep the player's own facing.
+        if alice.glass_performing() {
+            player.script_facing = yaw;
+        }
         let still_scripted = interactions.scripted()
+            || alice.glass_performing()
             || interactions.duchess.as_ref().is_some_and(|d| d.cinematic())
             || interactions
                 .school
@@ -2429,6 +2503,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         if interactions.levels.iter().any(|s| s.ctl.dismiss_summons()) {
             alice.dismiss_summon();
         }
+        loop_span = crate::frame_profile::span("loop_encounters");
         interactions.activate_enemies();
         let scripted_motion = interactions.scripted();
         if let Some(s) = &mut interactions.encounters {
@@ -2488,7 +2563,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
             player.knockback(f.impulse);
             audio.feedback(&f);
         }
+        loop_span = crate::frame_profile::span("loop_npc_glue");
         npcs.summon(alice.ally_target());
+        npcs.summon_body(alice.summon_target());
         npcs.activate_levels(&interactions.levels);
         npcs.notarget(stats.ignores_alice());
         if active && !story.busy() && !interactions.scripted() && world_dt > 0. {
@@ -2521,11 +2598,45 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         for &hit in &feedback.summon_hits {
             alice.hit_summon(hit);
         }
+        {
+            // Enemies are solid to Alice: slide her out of any body she overlaps.
+            let push = npcs.player_push(player.feet);
+            if push.length_squared() > 1e-6 {
+                let hit = scene.world.body_trace(player.feet, player.feet + push);
+                if !hit.start_solid {
+                    player.feet += push * hit.fraction;
+                }
+            }
+        }
+        // Native Entity::Damage (FUN_100e0b20) starts DrugFade for a MOD poison hit on a living player
+        // before health is subtracted, so a lethal poison hit still runs it.
+        let was_alive = stats.alive();
         stats.damage(feedback.damage);
+        if feedback.poison && feedback.damage > 0. && was_alive {
+            drug.start();
+        }
+        drug.update(if paused { 0. } else { dt });
         if feedback.will_drain > 0. {
             stats.spend_will(feedback.will_drain.min(stats.will()));
         }
         player.knockback(feedback.impulse);
+        player.velocity += feedback.pull;
+        if feedback.pull != Vec3::ZERO {
+            player.pulled = 0.1;
+        }
+        let plant_swallowed = feedback.swallow.is_some() && stats.alive();
+        if let Some(at) = feedback.swallow.filter(|_| stats.alive()) {
+            player.feet = at;
+            player.velocity = Vec3::ZERO;
+        }
+        if let Some((from, v)) = feedback.launch.filter(|_| stats.alive()) {
+            player.feet = from;
+            player.velocity = v;
+            player.grounded = false;
+        }
+        if feedback.freeze.contains(&crate::dice::ALICE) && stats.alive() {
+            alice.phantasm_freeze(player.feet);
+        }
         if feedback.damage > 0. {
             println!(
                 "Guard struck Alice: {} damage, {} sanity",
@@ -2540,7 +2651,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
             weapon_buttons.block();
         }
         if !stats.alive() {
-            alice.die();
+            alice.die_from(feedback.damage, feedback.impulse);
         }
         let death_animation =
             !stats.alive() && focused && !paused && !menu && !inventory_menu && !console_input;
@@ -2568,9 +2679,11 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
             }
             targets.extend(interactions.levels_targets());
         }
+        loop_span = crate::frame_profile::span("loop_weapons");
         targets.extend(alice.ice_targets());
         alice.world_time(dt, world_dt);
         alice.notarget(stats.ignores_alice());
+        alice.lock_strafe = preferences.lock_strafe && !flying;
         let weapon_sounds = alice.update_funded(
             if (active && !pand_cinematic) || death_animation {
                 dt
@@ -2594,6 +2707,14 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         );
         if let Some(message) = alice.weapon_notice.take() {
             hud.announce(message);
+        }
+        player.back_tag = Some(alice.back_tag);
+        {
+            let step = alice.take_gesture_travel();
+            if step.length_squared() > 1e-8 && player.grounded && stats.alive() {
+                let moved = player.gesture_step(&scene.world, step);
+                alice.gesture_moved(moved);
+            }
         }
         for mut hit in alice.take_hits() {
             if alice.hit_ice(hit) {
@@ -2629,6 +2750,26 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                 hit.kind = hit.kind.means();
             } else {
                 hit.damage = stats.attack_damage(hit.damage);
+            }
+            if hit.damage > 0. {
+                let id = hit.id;
+                let model = if id == crate::duchess::ID {
+                    Some("c_duchess")
+                } else if id >= crate::encounters::BASE {
+                    interactions
+                        .levels_blood_model(id)
+                        .or_else(|| interactions.encounters.as_ref().and_then(|s| s.blood_model(id)))
+                } else if id >= crate::interaction::SHOT_BASE {
+                    None
+                } else if id >= crate::school2::ENEMY_BASE {
+                    Some(if id - crate::school2::ENEMY_BASE < 100 { "c_boojum" } else { "cardguard_club" })
+                } else {
+                    npcs.model_name(id)
+                };
+                let model = model.or_else(|| interactions.levels_blood_model(id));
+                if let Some(model) = model.map(str::to_owned) {
+                    blood.hit(&mut assets, &blood_specs, &scene.world, &model, hit_origin, hit.kind, hit.damage);
+                }
             }
             if hit.id == crate::duchess::ID {
                 // A projectile still in flight after Alice dies must not lock retry in a defeat cinematic.
@@ -2723,6 +2864,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         for sound in weapon_sounds {
             audio.weapon_effect(sound);
         }
+        loop_span = crate::frame_profile::span("loop_camera_audio");
         for (path, origin) in alice.take_world_audio() {
             audio.world_effect_at(path, origin);
         }
@@ -2798,19 +2940,57 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
             .as_ref()
             .and_then(|s| s.return_visit.as_ref())
             .and_then(|s| s.camera());
-        let scripted_camera = pand_camera.or_else(|| {
-            cinematic_camera.map(|(eye, target, _)| crate::cinematic::Camera::look(eye, target))
+        let frozen_camera = alice
+            .frozen()
+            .map(|(time, origin, yaw)| frozen_orbit.camera(&scene.world, time, origin, yaw));
+        let glass_camera = alice.glass_performing().then(|| {
+            let center = player.feet + crate::collision::PLAYER_CENTER;
+            let rotation = Quat::from_rotation_z(direction.y.atan2(direction.x));
+            // Pull in from the follow distance, then keep creeping closer.
+            let t = (alice.glass_age() / 0.9).clamp(0., 1.);
+            let t = t * t * (3. - 2. * t);
+            let creep = (alice.glass_age() * 0.04).min(0.12);
+            let near = vec3(-70., -40., 12.);
+            let far = vec3(-150., -60., 30.);
+            crate::cinematic::Camera::look(
+                center + rotation * (far.lerp(near, t) * (1. - creep)),
+                center + Vec3::Z * 14.,
+            )
         });
+        let bite_camera = bite_view.update(
+            &scene.world,
+            // HELD selects the engine's topdown camera whoever holds Alice; a mushroom swallow has
+            // no bite cues, so the frame stays at 0 (no kicks).
+            interactions.duchess.as_ref().and_then(|d| d.bite_frame()).or(plant_swallowed.then_some(0.)),
+            direction,
+            player.feet + Vec3::Z * crate::camera::Bite::VIEW_HEIGHT,
+            if active { dt } else { 0. },
+        );
+        let bite_visible = bite_camera.is_some();
+        let scripted_camera = pand_camera
+            .or(bite_camera)
+            .or_else(|| {
+                cinematic_camera
+                    .map(|(eye, target, _)| crate::cinematic::Camera::look(eye, target))
+            })
+            .or(frozen_camera)
+            .or(glass_camera);
         let (eye, aim, gameplay_alice) = if third_person && !flying {
+            let view = idle_view.update(
+                direction,
+                alice.idle_camera() && scripted_camera.is_none(),
+                if active { dt } else { 0. },
+            );
             follow_camera.update(
                 &scene.world,
                 player.feet,
-                direction,
+                view,
                 preferences.camera_distance,
                 if active { dt } else { 0. },
             )
         } else {
             follow_camera.reset();
+            idle_view.reset();
             (pos, pos + direction, false)
         };
         let fade = interactions
@@ -2863,8 +3043,26 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
             .map_or(Vec3::ZERO, |p| p.quake_offset())
             + interactions.levels.iter().map(|s| s.ctl.quake_offset()).sum::<Vec3>();
         let (camera, target) = (view.eye + quake, view.target + quake);
+        // Demon king earthquake: cgamex86 subtracts the kick (degrees) from pitch, yaw and roll.
+        let kick = alice.view_kick();
+        let (target, kick_up) = if kick == Vec3::ZERO {
+            (target, Vec3::Z)
+        } else {
+            let forward = (target - camera).normalize_or_zero();
+            let right = forward.cross(Vec3::Z).normalize_or_zero();
+            let level = right.cross(forward);
+            let turned = Quat::from_axis_angle(Vec3::Z, (-kick.y).to_radians())
+                * Quat::from_axis_angle(right, kick.x.to_radians())
+                * forward;
+            let up = Quat::from_axis_angle(turned, (-kick.z).to_radians()) * level;
+            (camera + turned * (target - camera).length(), up)
+        };
         let show_alice = !interactions.level_hides_player() && if scripted_camera.is_some() {
             rage_scene.is_some_and(|(_, finished)| !finished)
+                || frozen_camera.is_some()
+                || glass_camera.is_some()
+                // The recorded bite camera looks down at Alice while the Duchess carries her.
+                || (bite_visible && pand_camera.is_none())
                 || (cinematic_camera.is_some_and(|(_, _, show)| show) && pand_camera.is_none())
         } else {
             gameplay_alice && camera.distance(player.feet + Vec3::Z * 32.) > 30.
@@ -2899,24 +3097,27 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         if let Some(distance) = interactions.levels.iter().find_map(|s| s.ctl.fog_distance()) {
             scene.atmosphere.distance.w = distance;
         }
+        loop_span = crate::frame_profile::span("loop_pre_draw");
         clear_background(scene.atmosphere.background());
         let world_camera = Camera3D {
             position: camera,
             target,
-            up: pand_camera.map_or(Vec3::Z, |c| c.up),
-            fovy: interactions
+            up: pand_camera.map_or(kick_up, |c| c.up),
+            fovy: drug.fovy(interactions
                 .beyond
                 .as_ref()
                 .and_then(|b| b.scene_fovy(screen_width() / screen_height()))
                 .or_else(|| interactions.levels.iter().find_map(|s| s.ctl.scene_fovy(screen_width() / screen_height())))
-                .unwrap_or(75.0f32.to_radians()),
+                .unwrap_or(75.0f32.to_radians())),
             z_near: 2.,
             z_far: 30000.,
             ..Default::default()
         };
         set_camera(&world_camera);
+        let pre_transforms = crate::frame_profile::span("pre_transforms");
         let mut transforms = interactions.transforms();
         transforms.extend(scene.world.traversal.transforms(&player));
+        drop(pre_transforms);
         let rope_hand = interactions
             .pandemonium
             .as_ref()
@@ -2928,9 +3129,15 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                     .and_then(|g| scene.world.traversal.rope(g.id))
                     .map(|r| (r.model, player.feet + Vec3::Z * 40.))
             });
-        scene.update_ropes(world_dt, rope_hand, &transforms);
+        { let _p = crate::frame_profile::span("pre_ropes");
+        scene.update_ropes(world_dt, rope_hand, &transforms); }
+        let pre_steam = crate::frame_profile::span("pre_steam");
         steam.animate(environment_clock);
         steam.sync(&interactions.event_world);
+        if let Some(d) = &interactions.duchess {
+            let (ids, on) = d.hearth_emitters();
+            steam.script_group(&ids, on);
+        }
         steam.collected(&pickups, &stats);
         if interactions
             .school
@@ -2946,35 +3153,78 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
             p.gate_particles(&mut steam);
         }
         interactions.place_level_particles(&mut steam);
+        drop(pre_steam);
+        let show_alice_in_mirror = !interactions.level_hides_player();
+        let pre_lights = crate::frame_profile::span("pre_lights");
         let mut lights = steam.lights();
         lights.extend(alice.lights());
         lights.extend(npcs.lights());
+        lights.extend(power_art.drop_lights(&stats, &loot_visit));
         for slot in &interactions.levels { lights.extend(slot.ctl.lights()); }
-        scene.prepare_camera_portals(&world_camera, environment_clock, fullbright, &transforms);
-        crate::lighting::select(lights, camera, &scene.world);
+        drop(pre_lights);
+        let pre_portals = crate::frame_profile::span("pre_portals");
+        scene.prepare_camera_portals_with(&world_camera, environment_clock, fullbright, &transforms, &mut |fb| {
+            if show_alice_in_mirror {
+                alice.draw_ghost(player.feet, fb, stats.invisible > 0. && !alice.glass_performing());
+            }
+        });
+        drop(pre_portals);
+        { let _p = crate::frame_profile::span("lighting_select");
+        crate::lighting::select(lights, camera, &scene.world); }
         crate::render_fx::begin_view(
             &world_camera,
             environment_clock,
             &scene.atmosphere,
             fullbright,
         );
+        loop_span = crate::frame_profile::span("loop_scene_draw");
         scene.draw(camera, environment_clock, fullbright, false, &transforms);
-        if show_alice && stats.invisible <= 0. {
-            crate::lighting::shadow(&scene.world, player.feet, 22.);
-        }
+        loop_span = crate::frame_profile::span("loop_actors_draw");
         alice.atmosphere(&scene.atmosphere, camera);
-        if show_alice && !interactions.school.as_ref().is_some_and(|s| s.cinematic()) {
-            alice.draw_ghost(player.feet, fullbright, stats.invisible > 0.);
+        if show_alice && !plant_swallowed && !interactions.school.as_ref().is_some_and(|s| s.cinematic()) {
+            { let _p = crate::frame_profile::span("a_alice");
+            alice.draw_ghost(player.feet, fullbright, stats.invisible > 0. && !alice.glass_performing()); }
+            if stats.invisible <= 0. && !plant_swallowed {
+                let _p = crate::frame_profile::span("a_ashadow");
+                crate::lighting::figure_shadow(&scene.world, player.feet, &alice.shadow_triangles(), crate::lighting::FIGURE_LIGHT);
+            }
         }
+        { let _p = crate::frame_profile::span("a_npcs");
         npcs.draw(
             camera,
             (target - camera).normalize_or_zero(),
             &scene.atmosphere,
             fullbright,
-        );
+        ); }
+        // Alice bleeds when hurt. CE (decal ctor FUN_1005e790 + FUN_100de6f0 hooks): kills add no extra puddle.
+        let visit = save::visit_key(&maps[current], entry_spawn.as_deref());
+        if blood_visit != visit {
+            blood_visit = visit;
+            blood.clear_decals();
+        }
+        let blood_span = crate::frame_profile::span("a_blood");
+        let sanity = stats.sanity();
+        // CE: lava, slime, drowning and fire never bleed (FUN_100d92c0); every other hurt does.
+        if active && sanity < blood_sanity && !blood_skip {
+            blood.alice(&mut assets, &blood_specs, &scene.world, player.feet);
+        }
+        blood_skip = false;
+        blood_sanity = sanity;
+        for at in npcs.take_puddles() {
+            blood.puddle(&mut assets, &blood_specs, &scene.world, at);
+        }
+        for (at, normal) in npcs.take_chain_landings() {
+            blood.chain_landing(&mut assets, &blood_specs, at, normal);
+        }
+        blood.update(if active { dt } else { 0. });
+        blood.draw_decals(pickup_clock);
+        blood.draw(camera, &scene.atmosphere);
+        drop(blood_span);
         level_art.story_pose(&story);
+        { let _p = crate::frame_profile::span("level_art_draw");
         level_art.draw(&interactions, &hints, &scene.atmosphere, camera, fullbright);
-        impacts.draw(camera);
+        impacts.draw(camera); }
+        { let _p = crate::frame_profile::span("a_power");
         power_art.draw(
             &pickups,
             &stats,
@@ -2982,8 +3232,13 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
             &scene.atmosphere,
             camera,
             pickup_clock,
-        );
+        ); }
+        for origin in power_art.take_drop_cues() {
+            audio.world_effect_at("sound/item/essence/small/mtespu.wav", origin);
+        }
+        crate::lighting::flush_figures(&scene.world, camera);
         {
+            let _p = crate::frame_profile::span("scene_particles_etc");
             scene.draw_with_particles(
                 camera,
                 (target - camera).normalize_or_zero(),
@@ -3000,8 +3255,11 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                     b.draw_waves();
                 }
             }
-            level_art.effects(&interactions, camera, &scene.atmosphere);
+            { let _q = crate::frame_profile::span("level_art_effects");
+            level_art.effects(&interactions, camera, &scene.atmosphere); }
             alice.draw_effects(camera, fullbright, show_alice);
+            // The summon is drawn with the weapon effects, after the main queue flush.
+            crate::lighting::flush_figures(&scene.world, camera);
             let can_aim = !interactions.level_blocks_weapons() && !flying
                 && !pand_cinematic
                 && scripted_camera.is_none()
@@ -3044,6 +3302,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         if saves_enabled {
             save_frame.update();
         }
+        loop_span = crate::frame_profile::span("loop_ui");
         set_default_camera();
         if active {
             use crate::interaction::friendly::{use_owner, UseOwner};
@@ -3123,7 +3382,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         let show_details = help || menu;
         if paused && !menu && !inventory_menu && !console_input && !help {
             ui.paused(&if input.using_pad {
-                "A or Start to resume".into()
+                ("A or Start to resume").to_string()
             } else {
                 format!("{} or click to resume", input.label(&preferences, "P"))
             });
@@ -3200,7 +3459,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                 ),
                 format!(
                     "{}: menus   {}: chapters   {}: help",
-                    if input.using_pad { "Start" } else { "Esc" },
+                    if input.using_pad { ("Start").to_string() } else { "Esc".into() },
                     input.label(&preferences, "Tab"),
                     input.label(&preferences, "H")
                 ),
@@ -3228,6 +3487,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         }
         if (!show_details || inventory_menu) && !interactions.scripted() {
             hud.draw(&stats, &catalog, inventory_menu, &input, &preferences);
+            drug.draw();
             if !paused && !inventory_menu && !console_input && stats.alive() {
                 hud.draw_notice();
             }
@@ -3332,7 +3592,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                 skip_scene.draw(
                     &ui,
                     &if input.using_pad {
-                        "A".into()
+                        ("A").to_string()
                     } else {
                         input.label(&preferences, "Enter")
                     },
@@ -3409,6 +3669,11 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         if context_before != (menu, inventory_menu, console.open, paused) {
             input.suppress();
         }
+        drop(loop_span);
+        let cpu_ms = frame_started.elapsed().as_secs_f32() * 1000.;
+        crate::frame_profile::set_live(preferences.show_fps && preferences.fps_detail && preferences.fps_debug);
+        crate::hud::set_split(cpu_ms, &crate::frame_profile::take_frame());
+        crate::hud::set_perf(cpu_ms, scene.stats.layers, scene.stats.verts);
         next_frame().await;
         if active {
             crate::frame_profile::record_interval(interval_start);
@@ -3435,6 +3700,10 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
             scene.world.body_clear(player.feet),
             player.jumps
         );
+    }
+    if std::env::var_os("LOOKING_GLASS_FRAME_PROFILE").is_some() {
+        let d = &scene.stats;
+        println!("Draw stats: {} batches drawn, {} culled, {} triangles, {} verts updated, {} uncullable, {} layer draws", d.batches, d.culled, d.triangles, d.verts, d.uncullable, d.layers);
     }
     println!(
         "Weapon actions: {} emitted, {} impacts",

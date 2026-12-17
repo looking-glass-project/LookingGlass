@@ -4,6 +4,8 @@ use crate::{boojum, ladybug};
 
 pub const BOOJUM_CLIPS: &[&str] = &[
     "fly",
+    "idle_base",
+    "idle_to_fly",
     "attack_scream",
     "pain1",
     "death_part01",
@@ -15,7 +17,10 @@ pub const DIAMOND_CLIPS: &[&str] = &[
     "run",
     "alert1",
     "stand_attack",
+    "walk_2attack",
+    "staffcock",
     "pain1",
+    "pain2",
     "death_1",
     "death_frozen",
 ];
@@ -95,13 +100,25 @@ impl Resident {
                 Body::Ladybug(b)
             }
             model if crate::plants::Kind::from_model(model).is_some() => {
-                Body::Plant(crate::plants::Plant::new(
+                let mut plant = crate::plants::Plant::new(
                     crate::plants::Kind::from_model(model).unwrap(),
                     spawn.origin,
                     spawn.yaw,
                     spawn.scale,
                     spawn.resident_spawn.unwrap_or(0),
-                ))
+                );
+                let named = |n: &str| map.entities.iter().find(|e| e.get("targetname").is_some_and(|t| t == n));
+                plant.spit_to = (!spawn.name.is_empty())
+                    .then(|| named(&spawn.name))
+                    .flatten()
+                    .and_then(|e| e.get("target"))
+                    .and_then(|t| named(t))
+                    .and_then(|e| e.get("origin"))
+                    .and_then(|o| {
+                        let v: Vec<f32> = o.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                        (v.len() == 3).then(|| Vec3::new(v[0], v[1], v[2]))
+                    });
+                Body::Plant(plant)
             }
             model if crate::cards::Kind::from_model(model).is_some() => {
                 let mut g = crate::cards::Guard::new(
@@ -231,6 +248,19 @@ impl Resident {
             Body::Insect(b) => b.yaw,
             Body::Magma(b) => b.yaw,
             Body::Wildlife(b) => b.yaw,
+        }
+    }
+    pub fn take_puddles(&mut self) -> Vec<Vec3> {
+        match &mut self.body {
+            Body::Magma(g) => std::mem::take(&mut g.puddles),
+            _ => Vec::new(),
+        }
+    }
+    /// Phantasmagoria ice chain world hits (point, normal) awaiting their decal.
+    pub fn take_chain_landings(&mut self) -> Vec<(Vec3, Vec3)> {
+        match &mut self.body {
+            Body::Wildlife(c) => std::mem::take(&mut c.landings),
+            _ => Vec::new(),
         }
     }
     pub fn health(&self) -> f32 {
@@ -667,7 +697,10 @@ impl Resident {
                 self.health() > 0.,
                 Transform {
                     translation: self.position(),
-                    rotation: Quat::from_rotation_z(self.yaw()),
+                    rotation: match &self.body {
+                        Body::Boojum(b) => b.rotation(),
+                        _ => Quat::from_rotation_z(self.yaw()),
+                    },
                 },
                 scale,
                 fullbright,
@@ -740,17 +773,29 @@ impl Resident {
                     }
                 }
                 gl_use_default_material();
-                ladybug::Art::effects(b);
             }
         }
     }
 }
-fn boo_timing(data: &Data) -> boojum::Timing {
+fn mouth_tag(data: &Data, i: usize) -> Transform {
+    let clip = &data.clips["attack_scream"];
+    crate::clockwork::Rig::tag(
+        data,
+        "attack_scream",
+        clip.frame_time * crate::boojum::FX_FRAMES[i],
+        "tag_emitter_mouth",
+    )
+}
+pub(super) fn boo_timing(data: &Data) -> boojum::Timing {
     boojum::Timing {
         frame: data.clips["attack_scream"].frame_time,
         attack: data.clips["attack_scream"].duration(),
         pain: data.clips["pain1"].duration(),
         death: data.clips["death_part01"].duration(),
+        fly: data.clips["fly"].duration(),
+        start: data.clips["idle_to_fly"].duration(),
+        mouth: std::array::from_fn(|i| mouth_tag(data, i).translation),
+        mouth_rot: std::array::from_fn(|i| mouth_tag(data, i).rotation),
     }
 }
 
@@ -762,5 +807,13 @@ fn diamond_timing(data: &Data) -> combat::Timing {
         hit: data.clips["stand_attack"].frame_time * 5.,
         pain: data.clips["pain1"].duration(),
         death: data.clips["death_1"].duration(),
+        settle: 0.,
+        ready: data.clips["walk_2attack"].duration(),
+        cock: data.clips["staffcock"].duration(),
+        pain2: data.clips["pain2"].duration(),
+        attack2: 0.,
+        hit2: 0.,
+        ready_hit: data.clips["walk_2attack"].frame_time * 6.,
+        ready_damage: 1.,
     }
 }

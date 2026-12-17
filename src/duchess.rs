@@ -35,7 +35,12 @@ pub enum Stage {
 }
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Action {
+    /// RUN state (`run`).
     Chase,
+    /// APPROACH state (`walk_normal`).
+    Walk,
+    /// WALK_SCREAM state (`walk_stop_scream`).
+    Scream,
     Pepper,
     Pig,
     Smack,
@@ -46,9 +51,14 @@ pub enum Action {
     Death,
 }
 impl Action {
+    fn moving(self) -> bool {
+        matches!(self, Self::Chase | Self::Walk)
+    }
     fn clip(self) -> &'static str {
         match self {
             Self::Chase => "run",
+            Self::Walk => "walk_normal",
+            Self::Scream => "walk_stop_scream",
             Self::Pepper => "attack_4",
             Self::Pig => "attack_2",
             Self::Smack => "attack_3",
@@ -58,6 +68,45 @@ impl Action {
             Self::Pain => "pain1",
             Self::Death => "death",
         }
+    }
+}
+/// Native bone controller scales of the Duchess's attack clips: the server-side
+/// `setcontrollerscale` events of `c_duchess.tik` step the scale on exact frames.
+/// Controller 0 is `Bip01 Head` (the bite swells it to twice its size around the
+/// grab) and controller 3 is `Bip01 R UpperArm` (the smack swells the swinging arm),
+/// as bound in the game library's actor start-up.
+fn growth(action: Action, frame: f32) -> Option<(&'static str, f32)> {
+    let f = frame.floor().max(0.) as i32;
+    match action {
+        Action::Bite => Some((
+            "Bip01 Head",
+            match f {
+                ..=9 => 1.0,
+                10..=19 => 1.0 + (f - 9) as f32 * 0.1,
+                20..=59 => 2.0,
+                60 => 1.8,
+                61 => 1.7,
+                62 => 1.6,
+                63 => 1.5,
+                64 => 1.4,
+                65 => 1.2,
+                66 => 1.1,
+                _ => 1.0,
+            },
+        )),
+        Action::Smack => Some((
+            "Bip01 R UpperArm",
+            match f {
+                ..=0 => 1.0,
+                1..=4 => 1.0 + f as f32 * 0.2,
+                5..=13 => 1.8,
+                14 => 1.6,
+                15 => 1.4,
+                16 => 1.2,
+                _ => 1.0,
+            },
+        )),
+        _ => None,
     }
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -104,11 +153,38 @@ pub struct State {
     accumulator: f64,
     home: Vec3,
     pub notarget: bool,
+    /// Side the Duchess circles an obstacle that blocks her way to Alice (+1/-1, 0 = none).
+    #[serde(default)]
+    detour: f32,
+    #[serde(default)]
+    stuck: u32,
+    /// Native sticky ANIM_DONE: the legs clip finished once since the state was entered.
+    #[serde(default)]
+    anim_done: bool,
+    /// Time since the last 20 Hz actor tick.
+    #[serde(default)]
+    ai_tick: f32,
+    /// Actor clock (s) and the cached CAN_SEE_ENEMY result with its next refresh.
+    #[serde(default)]
+    ai_clock: f32,
+    #[serde(default)]
+    sight: bool,
+    #[serde(default)]
+    sight_next: f32,
+    #[serde(default)]
+    rng: u32,
+    /// Native Phase goal: the farthest dodge node, chosen when the dodge starts.
+    #[serde(default)]
+    dodge_goal: Option<Vec3>,
+    #[serde(default)]
+    clear_time: f32,
 }
 pub struct Timing {
     intro_tracks: Vec<crate::fortress::spline::Spline>,
     pub clips: BTreeMap<String, (f32, f32)>,
     death_focus: Vec<Vec3>,
+    /// Model-space `tag_pickup` (hand) and `tag_pigbaby` (mouth; the map defines no `tag_gut`, and the clip damages from this tag) per frame of the bite clip.
+    bite_tags: Vec<(Vec3, Vec3)>,
 }
 impl Timing {
     fn load(a: &mut Assets) -> Result<Self> {
@@ -116,8 +192,9 @@ impl Timing {
         let s = Skeleton::parse(&a.read(&format!("{}/{}", d.path, d.model))?)?;
         let mut clips = BTreeMap::new();
         let mut death_focus = Vec::new();
+        let mut bite_tags = Vec::new();
         for name in [
-            "idle_1", "run", "run_away", "attack_1", "raise", "attack_2", "attack_3", "attack_4",
+            "idle_1", "run", "walk_normal", "walk_stop_scream", "run_away", "attack_1", "raise", "attack_2", "attack_3", "attack_4",
             "pain1", "death",
         ] {
             let file = d
@@ -144,6 +221,18 @@ impl Timing {
                         .push(pose[head].translation.lerp(pose[neck].translation, blend) * d.scale);
                 }
             }
+            if name == "raise" {
+                let find = |tag: &str| s.bones.iter().position(|b| b.name == tag);
+                if let (Some(hand), Some(gut)) = (find("tag_pickup"), find("tag_pigbaby")) {
+                    for frame in 0..c.frames.len() {
+                        let pose = s.global_pose(&c.sample(frame as f32 * c.frame_time, false));
+                        bite_tags.push((
+                            pose[hand].translation * d.scale,
+                            pose[gut].translation * d.scale,
+                        ));
+                    }
+                }
+            }
             clips.insert(name.into(), (c.duration(), c.frame_time));
         }
         let mut intro_tracks = Vec::new();
@@ -161,6 +250,7 @@ impl Timing {
         Ok(Self {
             clips,
             death_focus,
+            bite_tags,
             intro_tracks,
         })
     }
@@ -169,6 +259,17 @@ impl Timing {
     }
     fn frame(&self, action: Action, frame: f32) -> f32 {
         self.clips[action.clip()].1 * frame
+    }
+    /// Where the original `DragEnemy "tag_pickup" "tag_gut"` carries the victim, model space:
+    /// picked up at the hand, then drawn to the mouth by the first bite, following the clip.
+    fn held(&self, time: f32) -> Option<Vec3> {
+        let frame = (time / self.clips["raise"].1).max(0.);
+        let last = self.bite_tags.len().checked_sub(1)?;
+        let at = |f: usize| self.bite_tags[f.min(last)];
+        let (a, b) = (at(frame as usize), at(frame as usize + 1));
+        let (hand, gut) = (a.0.lerp(b.0, frame.fract()), a.1.lerp(b.1, frame.fract()));
+        let t = ((frame - 8.) / 26.).clamp(0., 1.);
+        Some(hand.lerp(gut, t * t * (3. - 2. * t)))
     }
     fn focus(&self, time: f32) -> Vec3 {
         let frame = (time / self.clips["death"].1).max(0.);
@@ -196,6 +297,59 @@ pub struct Duchess {
     points: BTreeMap<String, Vec3>,
     pub pickup_id: String,
     essence_origins: [Vec3; 4],
+    /// info_pathnode origins: the original's Chase behavior paths over this graph (PathNode/Path)
+    /// when the enemy is not directly reachable, instead of feeling around obstacles.
+    nodes: Vec<Vec3>,
+    /// `info_pathnode`s with spawnflag 4: the native dodge goals.
+    dodge_nodes: Vec<Vec3>,
+    links: Option<Vec<Vec<usize>>>,
+    /// The map's authored PathNode links; kept only where the Duchess's body can really walk them.
+    native: Option<Vec<Vec<usize>>>,
+    route: Vec<usize>,
+    route_age: f32,
+    /// Always-on fire emitters riding a moving wall: (entity id, wall group).
+    fires: Vec<(usize, usize, Vec3, Quat, bool)>,
+}
+/// PathNode positions and directed links from a FAKK `.pth` archive: each object is
+/// `u32 len, "PathNode"`, an id, a flag word, the origin at +12, then a link count followed by
+/// 24-byte records (`u16` target index, `u16` distance, 16 step bytes, 4 zero bytes).
+pub(crate) fn parse_pth(b: &[u8]) -> Option<(Vec<Vec3>, Vec<Vec<usize>>)> {
+    const MARK: &[u8] = b"\x08\x00\x00\x00PathNode";
+    let starts: Vec<usize> = (0..b.len().saturating_sub(MARK.len()))
+        .filter(|&i| &b[i..i + MARK.len()] == MARK)
+        .collect();
+    let n = starts.len();
+    let f = |at: usize| Some(f32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?));
+    let mut nodes = Vec::new();
+    let mut raw: Vec<Vec<usize>> = Vec::new();
+    for (k, &s) in starts.iter().enumerate() {
+        let o = s + MARK.len();
+        let end = starts.get(k + 1).copied().unwrap_or(b.len());
+        nodes.push(vec3(f(o + 12)?, f(o + 16)?, f(o + 20)?));
+        // Named nodes ("billstand", "turtle_jump_pos") carry a string before the link table, and
+        // a link's 16 step bytes are not always 0x80, so accept any run of 24-byte records whose
+        // targets are valid nodes and whose last word is zero; the real table is the one that
+        // ends closest to the next node.
+        let mut best: Option<(usize, usize, Vec<usize>)> = None;
+        for c in o + 24..end.saturating_sub(3) {
+            let count = u32::from_le_bytes(b[c..c + 4].try_into().ok()?) as usize;
+            let stop = c + 4 + count * 24;
+            if !(1..=16).contains(&count) || stop > end {
+                continue;
+            }
+            let targets: Vec<usize> = (0..count)
+                .map(|i| c + 4 + i * 24)
+                .filter(|&r| b[r + 20..r + 24] == [0; 4])
+                .map(|r| u16::from_le_bytes([b[r], b[r + 1]]) as usize)
+                .filter(|&t| t < n)
+                .collect();
+            if targets.len() == count && best.as_ref().is_none_or(|(tail, _, _)| end - stop < *tail) {
+                best = Some((end - stop, c, targets));
+            }
+        }
+        raw.push(best.map(|(_, _, t)| t).unwrap_or_default());
+    }
+    (n >= 2).then_some((nodes, raw))
 }
 fn entity<'a>(map: &'a Bsp, name: &str) -> Result<&'a BTreeMap<String, String>> {
     map.entities
@@ -268,6 +422,31 @@ impl Duchess {
         ] {
             points.insert(n.into(), origin(map, n)?);
         }
+        // Alice's start point also hangs above the floor; drop it onto the ground so she does not fall in.
+        if let Ok(world) = World::from_bsp(map) {
+            let at = points["fuck_pos"];
+            let half = crate::collision::PLAYER_HALF;
+            let c = crate::collision::PLAYER_CENTER;
+            let top = at + c;
+            let down = world.sweep(top, top - Vec3::Z * 96., half);
+            if !down.start_solid && down.fraction < 1. && down.normal.z >= 0.65 {
+                points.insert("fuck_pos".into(), top - Vec3::Z * 96. * down.fraction - c + Vec3::Z * 0.25);
+            }
+        }
+        // The Duchess's waypoints hang above the floor; her model origin is at her feet, so the
+        // scripted entrance (duchessin -> duchessout) would otherwise leave her floating.
+        if let Ok(world) = World::from_bsp(map) {
+            for n in ["duchessin", "duchessout"] {
+                let at = points[n];
+                // Settle with her walking hull so she lands where `walk` can move her from.
+                let half = vec3(32., 32., 64.);
+                let top = at + Vec3::Z * (64.1 + 8.);
+                let down = world.sweep(top, top - Vec3::Z * 96., half);
+                if !down.start_solid && down.fraction < 1. && down.normal.z >= 0.65 {
+                    points.insert(n.into(), top - Vec3::Z * (96. * down.fraction + 64.1) + Vec3::Z * 0.5);
+                }
+            }
+        }
         let mut objects = Vec::new();
         for e in map.entities.iter().filter(|e| supported(e)) {
             let model = e
@@ -314,10 +493,10 @@ impl Duchess {
                 coop: None,
                 stage: Stage::Waiting,
                 time: 0.,
-                action: Action::Chase,
+                action: Action::Walk,
                 clock: 0.,
                 health: 600.,
-                feet: origin(map, "duchessout")?,
+                feet: points["duchessout"],
                 yaw: -std::f32::consts::FRAC_PI_2,
                 shots: vec![],
                 bursts: vec![],
@@ -336,6 +515,16 @@ impl Duchess {
                 accumulator: 0.,
                 home: Vec3::ZERO,
                 notarget: false,
+                detour: 0.,
+                stuck: 0,
+                clear_time: 0.,
+                dodge_goal: None,
+                anim_done: false,
+                ai_tick: 0.,
+                ai_clock: 0.,
+                sight: false,
+                sight_next: 0.,
+                rng: 0x9e37_79b9,
             },
             timing,
             objects,
@@ -343,7 +532,49 @@ impl Duchess {
             points,
             pickup_id: format!("potears3:{pickup_index}"),
             essence_origins,
+            nodes: map
+                .entities
+                .iter()
+                .filter(|e| e.get("classname").is_some_and(|c| c == "info_pathnode"))
+                .filter_map(|e| e.get("origin").and_then(|v| crate::interaction::vector(v)))
+                .collect(),
+            dodge_nodes: map
+                .entities
+                .iter()
+                .filter(|e| e.get("classname").is_some_and(|c| c == "info_pathnode"))
+                .filter(|e| {
+                    e.get("spawnflags")
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                        .is_some_and(|f| f & 4 != 0)
+                })
+                .filter_map(|e| e.get("origin").and_then(|v| crate::interaction::vector(v)))
+                .collect(),
+            links: None,
+            native: None,
+            route: Vec::new(),
+            route_age: 0.,
+            fires: map
+                .entities
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.get("model").is_some_and(|m| matches!(m.trim_start_matches("models/"), "fx_emitter_fire_expensive.tik" | "fx_eyestaff_spark.tik" | "fx_eyestaff_splode.tik" | "prj_napalm.tik")))
+                .filter_map(|(i, e)| {
+                    Some((
+                        i,
+                        group(e.get("targetname")?)?,
+                        crate::interaction::vector(e.get("origin")?)?,
+                        crate::decorations::rotation(e),
+                        e.get("targetname").is_some_and(|n| n == "firesparklies"),
+                    ))
+                })
+                .collect(),
         };
+        // The map's own `.pth` archive holds the PathNode positions and the links the original's
+        // Chase behavior searches; use them instead of re-deriving links from body sweeps.
+        if let Some((nodes, links)) = a.read("maps/potears3.pth").ok().and_then(|b| parse_pth(&b)) {
+            s.nodes = nodes;
+            s.native = Some(links);
+        }
         s.rebuild(map)?;
         Ok(s)
     }
@@ -445,6 +676,68 @@ impl Duchess {
         self.state.stage = stage;
         self.state.time = 0.;
     }
+    /// Did the clip pass `frame` (of the looping cycle) during this step? Native client events.
+    fn crossed(&self, action: Action, frame: f32) -> bool {
+        let d = self.timing.duration(action);
+        let t = self.timing.frame(action, frame);
+        ((self.state.clock - t) / d).floor() > ((self.state.clock - STEP - t) / d).floor()
+    }
+    fn roll(&mut self) -> f32 {
+        let mut x = if self.state.rng == 0 { 0x9e37_79b9 } else { self.state.rng };
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.state.rng = x;
+        (x & 0x7fff) as f32 / 32768.
+    }
+    /// Native CHANCE condition: `rand() & 0x7fff` over 32768 below the parameter.
+    fn chance(&mut self, p: f32) -> bool {
+        self.roll() < p
+    }
+    /// ATTACK_RANGED: pig baby 30%, else pepper.
+    fn ranged(&mut self) -> Action {
+        if self.chance(0.3) {
+            Action::Pig
+        } else {
+            Action::Pepper
+        }
+    }
+    /// ATTACK_MELEE: head bite 50%, else pepper smack; summons are only ever smacked.
+    fn melee(&mut self, victim: usize) -> Action {
+        if self.chance(0.5) && combat::player_id(victim) {
+            Action::Grab
+        } else {
+            Action::Smack
+        }
+    }
+    /// Seek/Watch turn: at most `turnspeed` toward the heading this step.
+    fn turn_toward(&mut self, heading: f32) {
+        let tau = std::f32::consts::TAU;
+        let mut d = (heading - self.state.yaw) % tau;
+        if d > std::f32::consts::PI {
+            d -= tau;
+        } else if d < -std::f32::consts::PI {
+            d += tau;
+        }
+        let limit = TURN_RATE * STEP;
+        self.state.yaw += d.clamp(-limit, limit);
+    }
+    /// Enter a state of the native machine, with its entry sound for attacks.
+    fn begin(&mut self, action: Action, out: &mut Feedback) {
+        self.action(action);
+        self.state.anim_done = false;
+        let sound = match action {
+            Action::Grab => Some("sound/character/duchess/attack_1.wav"),
+            Action::Smack => Some("sound/character/duchess/attack_3.wav"),
+            Action::Pig => Some("sound/character/duchess/attack_2.wav"),
+            Action::Pepper => Some("sound/character/duchess/attack_4.wav"),
+            _ => None,
+        };
+        if let Some(sound) = sound {
+            self.state.attacks += 1;
+            out.spatial_sounds.push((sound, self.state.feet + Vec3::Z * 64.));
+        }
+    }
     fn action(&mut self, action: Action) {
         self.state.action = action;
         if action != Action::Bite {
@@ -476,25 +769,33 @@ impl Duchess {
             self.state.bursts.clear();
             Some("sound/character/duchess/death.wav")
         } else {
+            // Native: the pain clip's frame-0 client event plays the sound, so only entering
+            // the PAIN state is audible, not every hit during it.
             if self.state.pain >= 50. && self.state.action != Action::Pain {
                 self.state.pain = 0.;
                 self.action(Action::Pain);
+                return Some("sound/character/duchess/pain1.wav");
             }
-            Some("sound/character/duchess/pain1.wav")
+            None
         }
     }
     pub fn threatened(&mut self, incoming: bool) {
         if incoming
             && self.state.stage == Stage::Fighting
-            && self.state.dodge_wait <= 0.
             && matches!(
                 self.state.action,
-                Action::Chase | Action::Pepper | Action::Pig
+                Action::Chase | Action::Walk | Action::Pepper | Action::Pig
             )
         {
             self.action(Action::Phase);
-            self.state.dodge_wait = 5.;
             self.state.dodges += 1;
+            // Native Phase: the farthest available flag-4 path node from the Duchess.
+            let from = self.state.feet;
+            self.state.dodge_goal = self
+                .dodge_nodes
+                .iter()
+                .copied()
+                .max_by(|a, b| a.distance_squared(from).total_cmp(&b.distance_squared(from)));
         }
     }
     pub fn group_offset(&self, g: usize) -> Vec3 {
@@ -525,7 +826,8 @@ impl Duchess {
                 } else {
                     0.
                 };
-                q = Quat::from_rotation_z(a);
+                // Source rotateZ is roll: about our local X, not the vertical axis.
+                q = Quat::from_rotation_x(a);
             }
             "secretdoorobj" => {
                 let f = match self.state.stage {
@@ -534,7 +836,8 @@ impl Duchess {
                     Stage::Well => 1. - (self.state.time / 1.).min(1.),
                     _ => 0.,
                 };
-                q = Quat::from_rotation_y(90_f32.to_radians() * f);
+                // rotateYupto(90) is yaw: the door swings about the vertical axis.
+                q = Quat::from_rotation_z(90_f32.to_radians() * f);
                 let pivot = self.points["secretdoororigin"] + self.group_offset(2);
                 p = pivot + q * (p - pivot);
             }
@@ -544,7 +847,8 @@ impl Duchess {
                     Stage::Complete => 1.,
                     _ => 0.,
                 };
-                q = Quat::from_rotation_z(
+                // rotateZ (roll, local X): the leaves lift on their outer hinges.
+                q = Quat::from_rotation_x(
                     90_f32.to_radians() * f * if o.name == "welldoor1" { 1. } else { -1. },
                 );
             }
@@ -554,7 +858,8 @@ impl Duchess {
                 } else {
                     0.
                 };
-                q = Quat::from_rotation_x((-30_f32 + 60. * f).to_radians());
+                // rotateX is pitch (local Y).
+                q = Quat::from_rotation_y((-30_f32 + 60. * f).to_radians());
                 let pivot = self.points["wellleverorg"];
                 p = pivot + q * (p - pivot);
             }
@@ -579,10 +884,53 @@ impl Duchess {
     pub fn colliders(&self) -> impl Iterator<Item = Collider> + '_ {
         self.objects.iter().map(|o| o.collider.clone())
     }
+    /// Entity ids of the `firesparklies` emitters and whether the script has them shown
+    /// (`start_emitters` 0.3 s into `expand_room`, `stop_emitters` 3 s later).
+    pub fn hearth_emitters(&self) -> (Vec<usize>, bool) {
+        let ids = self.fires.iter().filter(|f| f.4).map(|f| f.0).collect();
+        (ids, self.state.stage == Stage::Expanding && (0.3..3.3).contains(&self.state.time))
+    }
+    /// Pose offsets for the fire emitters bound to the moving walls.
+    pub fn emitter_poses(&self) -> Vec<(crate::entity::Id, Transform)> {
+        self.fires
+            .iter()
+            .map(|&(id, g, origin, rotation, _)| {
+                (
+                    crate::entity::Id(id),
+                    Transform {
+                        translation: origin + self.group_offset(g),
+                        rotation,
+                    },
+                )
+            })
+            .collect()
+    }
     pub fn transforms(&self) -> impl Iterator<Item = (usize, Vec3, Quat)> + '_ {
         self.objects
             .iter()
             .map(|o| (o.model, o.pose.translation, o.pose.rotation))
+    }
+    /// Land her entrance points on the floor as it is once the room has finished expanding
+    /// (the moving brushes include the hearth), so the walking hull starts clear of them.
+    fn settle_final(&mut self, world: &mut World) {
+        let stage = std::mem::replace(&mut self.state.stage, Stage::Fighting);
+        let poses: Vec<_> = self.objects.iter().map(|o| self.object_pose(o)).collect();
+        self.state.stage = stage;
+        let colliders: Vec<_> = self.objects.iter().zip(&poses)
+            .map(|(o, p)| o.shape.at(p.translation, p.rotation)).collect();
+        let before = world.dynamic_clone();
+        world.set_dynamic(colliders);
+        let half = vec3(32., 32., 64.);
+        for n in ["duchessin", "duchessout"] {
+            let at = self.points[n];
+            let top = at + Vec3::Z * (64.1 + 24.);
+            let down = world.sweep(top, top - Vec3::Z * 160., half);
+            if !down.start_solid && down.fraction < 1. && down.normal.z >= 0.65 {
+                self.points.insert(n.into(), top - Vec3::Z * (160. * down.fraction + 64.1) + Vec3::Z * 0.5);
+            }
+        }
+        world.set_dynamic(before);
+        self.state.feet = self.points["duchessout"];
     }
     pub fn advance(
         &mut self,
@@ -594,6 +942,7 @@ impl Duchess {
         if dt <= 0. || !dt.is_finite() {
             return Ok(());
         }
+        player.held = false;
         if self.cinematic() {
             self.state.time += dt.min(0.1);
         }
@@ -610,6 +959,7 @@ impl Duchess {
             player.release_rope();
             player.script_facing = std::f32::consts::FRAC_PI_2;
             self.state.home = player.feet;
+            self.settle_final(world);
         }
         match self.state.stage {
             Stage::Expanding if self.state.time >= 4.2 => self.stage(Stage::Introduction),
@@ -780,7 +1130,7 @@ impl Duchess {
             self.state.feet + Vec3::Z * 64.,
             player.eye(),
             self.state.notarget,
-            self.state.action != Action::Chase,
+            !self.state.action.moving(),
         );
         if let Some(index) = self.state.coop.as_ref().and_then(|c| c.grab)
             .filter(|_| self.state.action == Action::Bite) {
@@ -869,49 +1219,167 @@ impl Duchess {
             .sweep(self.state.feet + Vec3::Z * 64., eye, Vec3::splat(0.5))
             .fraction
             >= 1.;
-        if self.state.action != Action::Phase {
-            self.state.yaw = delta.y.atan2(delta.x);
+        // ATTACK_HEAD_BITE only runs DragEnemy: she no longer watches or turns toward the
+        // victim she carries, which would orbit her around the hand holding Alice.
+        // Native Watch (attack states) turns toward the enemy at `turnspeed`; the moving states
+        // turn toward their path heading instead, and the rest do not turn.
+        if matches!(
+            self.state.action,
+            Action::Pepper | Action::Pig | Action::Smack | Action::Grab
+        ) {
+            self.turn_toward(delta.y.atan2(delta.x));
+        }
+        let steps: &[(f32, &'static str)] = match self.state.action {
+            Action::Walk => &[
+                (0., "sound/character/duchess/walkstep1.wav"),
+                (10., "sound/character/duchess/walkstep2.wav"),
+            ],
+            Action::Chase => &[
+                (4., "sound/character/duchess/runstep1.wav"),
+                (11., "sound/character/duchess/runstep2.wav"),
+            ],
+            Action::Scream => &[
+                (0., "sound/character/duchess/walkstep1.wav"),
+                (7., "sound/character/duchess/walk_stop_scream.wav"),
+            ],
+            _ => &[],
+        };
+        for (frame, sound) in steps {
+            if self.crossed(self.state.action, *frame) {
+                out.spatial_sounds.push((sound, self.state.feet + Vec3::Z * 64.));
+            }
+        }
+        self.state.ai_tick += STEP;
+        let tick = self.state.ai_tick >= 0.05 - 1e-6;
+        if tick {
+            self.state.ai_tick -= 0.05;
+            self.state.ai_clock += 0.05;
+            // CAN_SEE_ENEMY is cached and refreshed every 0.2-0.3 s.
+            if self.state.ai_clock >= self.state.sight_next {
+                self.state.sight = visible;
+                let r = self.roll();
+                self.state.sight_next = self.state.ai_clock + 0.2 + r * 0.1;
+            }
         }
         match self.state.action {
-            Action::Chase => {
-                if visible && self.state.wait <= 0. {
-                    let a = if distance < 110. {
-                        if self.state.attacks % 2 == 0 && combat::player_id(victim) {
-                            Action::Grab
+            Action::Walk | Action::Chase => {
+                // Native c_duchess.st APPROACH (walk_normal) / RUN (run): transitions are
+                // evaluated on the 20 Hz actor tick in script order; ANIM_DONE is sticky from the
+                // end of the first legs cycle after the state is entered, and each CHANCE is
+                // rolled afresh on every evaluation, so attacks follow the first cycle quickly.
+                let run = self.state.action == Action::Chase;
+                if self.state.clock >= self.timing.duration(self.state.action) {
+                    self.state.anim_done = true;
+                }
+                let range = delta.length();
+                let mut next = None;
+                if tick {
+                    let done = self.state.anim_done;
+                    next = if run {
+                        if done && self.chance(0.4) {
+                            Some(self.ranged())
+                        } else if done && range < 300. {
+                            Some(Action::Walk)
                         } else {
-                            Action::Smack
+                            None
                         }
-                    } else if self.state.attacks % 3 == 2 {
-                        Action::Pig
+                    } else if range >= 350. {
+                        Some(Action::Chase)
+                    } else if range < 110. && self.state.sight {
+                        Some(self.melee(victim))
+                    } else if done && range >= 250. && self.chance(0.3) {
+                        Some(self.ranged())
+                    } else if done && range < 250. && self.chance(0.8) {
+                        Some(Action::Pepper)
+                    } else if done && self.state.clock > 4. && self.chance(0.4) {
+                        Some(Action::Scream)
                     } else {
-                        Action::Pepper
+                        None
                     };
-                    self.action(a);
-                    self.state.attacks += 1;
-                    out.spatial_sounds.push((
-                        match a {
-                            Action::Grab => "sound/character/duchess/attack_1.wav",
-                            Action::Smack => "sound/character/duchess/attack_3.wav",
-                            Action::Pig => "sound/character/duchess/attack_2.wav",
-                            _ => "sound/character/duchess/attack_4.wav",
-                        },
-                        self.state.feet + Vec3::Z * 64.,
-                    ));
-                } else if distance > 90. {
-                    self.walk(
-                        world,
-                        delta.truncate().normalize_or_zero(),
-                        if distance > 350. { 190. } else { 100. },
-                    );
+                }
+                if let Some(a) = next {
+                    self.begin(a, out);
+                } else {
+                    let direct = delta.truncate().normalize_or_zero();
+                    let speed = if run { RUN_SPEED } else { WALK_SPEED };
+                    // The original circles around obstacles (the Just Desserts tub) to reach
+                    // Alice: when she can't be seen or the straight walk stalls, sidestep
+                    // around the obstacle on the more open side until the way is clear.
+                    // Test the Duchess's own body, not her line of sight: a low table can be
+                    // seen over yet still block her. Keep a chosen side until the body path is clear.
+                    // The whole straight line to the enemy, not just the next few steps: the tub only blocks late.
+                    let reach = (distance - 90.).max(0.);
+                    // Judged exactly as the path graph's links are (body raised by her step height),
+                    // so a straight walk is only taken when the graph would also call it open.
+                    let clear = self.body_clear(world, self.state.feet, self.state.feet + direct.extend(0.) * reach);
+                    if clear && self.state.detour != 0. {
+                        self.state.clear_time += STEP;
+                        if self.state.clear_time > 0.35 {
+                            self.state.detour = 0.;
+                            self.state.clear_time = 0.;
+                        }
+                    } else if !clear {
+                        self.state.clear_time = 0.;
+                    }
+                    let nav = if clear {
+                        self.route.clear();
+                        None
+                    } else {
+                        self.nav_wish(world, target_feet)
+                    };
+                    if !clear && nav.is_none() && self.state.detour == 0. {
+                        let open = |turn: f32| {
+                            let dir = Quat::from_rotation_z(turn) * direct.extend(0.);
+                            let c = self.state.feet + Vec3::Z * 64.1;
+                            world.sweep(c, c + dir * 400., vec3(32., 32., 64.)).fraction
+                        };
+                        self.state.detour = if open(1.4) >= open(-1.4) { 1. } else { -1. };
+                    }
+                    let wish = if let Some(n) = nav {
+                        self.state.detour = 0.;
+                        n
+                    } else if self.state.detour == 0. {
+                        direct
+                    } else {
+                        let r = Quat::from_rotation_z(self.state.detour * 1.2) * direct.extend(0.);
+                        vec2(r.x, r.y)
+                    };
+                    let before = self.state.feet;
+                    // Native Seek: the actor turns at most `turnspeed 15` per 20 Hz tick toward the
+                    // heading and walks (root motion) along its facing, so it curves round corners.
+                    self.turn_toward(wish.y.atan2(wish.x));
+                    let facing = vec2(self.state.yaw.cos(), self.state.yaw.sin());
+                    self.walk(world, facing, speed);
+                    if self.state.feet.distance(before) < speed * STEP * 0.3 {
+                        self.state.stuck += 1;
+                        if self.state.stuck >= 8 {
+                            // Blocked even while circling: try the other way round.
+                            self.state.detour = if self.state.detour == 0. { 1. } else { -self.state.detour };
+                            self.state.stuck = 0;
+                        }
+                    } else {
+                        self.state.stuck = 0;
+                    }
+                }
+            }
+            Action::Scream => {
+                if self.state.clock >= self.timing.duration(Action::Scream) {
+                    self.begin(Action::Walk, out);
                 }
             }
             Action::Phase => {
-                let side = vec2(-delta.y, delta.x).normalize_or_zero()
-                    * if self.state.dodges % 2 == 0 { 1. } else { -1. };
-                self.walk(world, side, 340.);
-                if self.state.clock >= 0.85 {
-                    self.action(Action::Chase);
-                    self.state.wait = 0.3;
+                // Native run_away root motion straight at the goal, no collision; done within 96.
+                let goal = self.state.dodge_goal;
+                match goal.filter(|g| g.distance(self.state.feet) >= 96.) {
+                    Some(g) => {
+                        let to = g - self.state.feet;
+                        self.state.yaw = to.y.atan2(to.x);
+                        self.state.feet += to.normalize_or_zero() * (PHASE_SPEED * STEP).min(to.length());
+                    }
+                    None => {
+                        self.state.dodge_goal = None;
+                        self.begin(Action::Walk, out);
+                    }
                 }
             }
             Action::Pepper | Action::Pig => {
@@ -934,8 +1402,7 @@ impl Duchess {
                     }
                 }
                 if self.state.clock >= self.timing.duration(self.state.action) {
-                    self.action(Action::Chase);
-                    self.state.wait = 0.9;
+                    self.begin(Action::Walk, out);
                 }
             }
             Action::Smack => {
@@ -951,34 +1418,41 @@ impl Duchess {
                     }
                 }
                 if self.state.clock >= self.timing.duration(Action::Smack) {
-                    self.action(Action::Chase);
-                    self.state.wait = 0.75;
+                    self.begin(Action::Walk, out);
                 }
             }
             Action::Grab => {
                 if self.state.clock >= self.timing.duration(Action::Grab) {
-                    if distance < 120. && visible {
+                    if delta.length() < 120. {
                         self.state.home = player.feet;
                         self.action(Action::Bite);
                         if let Some(coop) = &mut self.state.coop {
                             coop.grab = combat::player_slot(victim);
                         }
                     } else {
-                        self.action(Action::Chase);
-                        self.state.wait = 0.8;
+                        self.begin(Action::Walk, out);
                     }
                 }
             }
             Action::Bite => {
                 let front = vec3(self.state.yaw.cos(), self.state.yaw.sin(), 0.);
-                let hold = self.state.feet + front * 65. + Vec3::Z * 35.;
-                if self.state.clock < self.timing.frame(Action::Bite, 64.) && world.body_clear(hold)
-                    && self.coop_hold_clear(victim, hold)
-                {
-                    player.feet = hold;
-                    player.velocity = Vec3::ZERO;
-                    player.cancel_climb();
-                    player.release_rope();
+                let hold = match self.timing.held(self.state.clock) {
+                    // The tag marks the victim's centre; the player's origin is at the feet.
+                    Some(tag) => {
+                        self.state.feet + Quat::from_rotation_z(self.state.yaw) * tag - Vec3::Z * 36.
+                    }
+                    None => self.state.feet + front * 65. + Vec3::Z * 35.,
+                };
+                if self.state.clock < self.timing.frame(Action::Bite, 64.) {
+                    // Native IS_GRABBED holds for the whole grab, so the HELD shake plays even when
+                    // the hold point is blocked; only the carrying move is gated on clearance.
+                    player.held = true;
+                    if world.body_clear(hold) && self.coop_hold_clear(victim, hold) {
+                        player.feet = hold;
+                        player.velocity = Vec3::ZERO;
+                        player.cancel_climb();
+                        player.release_rope();
+                    }
                 }
                 let frames = [34., 44., 54., 65.];
                 while self.state.cue < 4
@@ -995,18 +1469,131 @@ impl Duchess {
                     self.state.cue += 1;
                 }
                 if self.state.clock >= self.timing.duration(Action::Bite) {
-                    self.action(Action::Chase);
-                    self.state.wait = 0.8;
+                    self.begin(Action::Walk, out);
                 }
             }
             Action::Pain => {
                 if self.state.clock >= self.timing.duration(Action::Pain) {
-                    self.action(Action::Chase);
-                    self.state.wait = 0.3;
+                    self.begin(Action::Walk, out);
                 }
             }
             Action::Death => (),
         }
+    }
+    /// Can the Duchess's body walk straight between two floor points at her own height?
+    fn body_clear(&self, world: &World, a: Vec3, b: Vec3) -> bool {
+        // Raised by her step height, as `walk` is, so floor trim and low ledges do not cut the graph.
+        let z = Vec3::Z * (self.state.feet.z + 64.1 + 18.);
+        let (a, b) = (vec3(a.x, a.y, 0.) + z, vec3(b.x, b.y, 0.) + z);
+        let t = world.sweep(a, b, vec3(32., 32., 64.));
+        !t.start_solid && t.fraction >= 1.
+    }
+    /// Original Chase over the PathNode graph: walk node to node along the shortest route to the
+    /// node nearest the enemy. Returns the heading toward the next waypoint, or None without a
+    /// usable route (caller falls back to feeling around the obstacle).
+    fn nav_wish(&mut self, world: &World, goal: Vec3) -> Option<Vec2> {
+        if self.nodes.len() < 2 {
+            return None;
+        }
+        if self.links.is_none() {
+            let n = self.nodes.len();
+            let mut links = vec![Vec::new(); n];
+            if let Some(native) = self.native.clone() {
+                // Authored topology. The original's actors slide along obstacles; this walker
+                // does not, so a link whose straight walk is blocked (59 -> 32 crosses the well)
+                // is dropped and the search goes round the long way instead.
+                for (i, targets) in native.iter().enumerate() {
+                    for &j in targets {
+                        if self.body_clear(world, self.nodes[i], self.nodes[j]) {
+                            links[i].push(j);
+                        }
+                    }
+                }
+            } else {
+                for i in 0..n {
+                    for j in i + 1..n {
+                        let d = self.nodes[i].truncate().distance(self.nodes[j].truncate());
+                        if d <= 800. && self.body_clear(world, self.nodes[i], self.nodes[j]) {
+                            links[i].push(j);
+                            links[j].push(i);
+                        }
+                    }
+                }
+            }
+            self.links = Some(links);
+        }
+        self.route_age += STEP;
+        let feet = self.state.feet;
+        if self.route_age >= 0.4 || self.route.is_empty() {
+            self.route_age = 0.;
+            let flat = |a: Vec3, b: Vec3| a.truncate().distance(b.truncate());
+            let nearest = |from: Vec3, need_clear: bool, me: &Self| -> Option<usize> {
+                let mut best: Option<(f32, usize)> = None;
+                for (i, n) in me.nodes.iter().enumerate() {
+                    if need_clear && !me.body_clear(world, from, *n) {
+                        continue;
+                    }
+                    let d = flat(from, *n);
+                    if best.map_or(true, |(b, _)| d < b) {
+                        best = Some((d, i));
+                    }
+                }
+                best.map(|(_, i)| i)
+            };
+            let start = nearest(feet, true, self).or_else(|| nearest(feet, false, self))?;
+            let end = nearest(goal, true, self).or_else(|| nearest(goal, false, self))?;
+            let links = self.links.as_ref()?;
+            let n = self.nodes.len();
+            let mut dist = vec![f32::INFINITY; n];
+            let mut prev = vec![usize::MAX; n];
+            let mut open = vec![start];
+            dist[start] = 0.;
+            while let Some(k) = (0..open.len()).min_by(|&a, &b| {
+                let f = |i: usize| dist[open[i]] + flat(self.nodes[open[i]], self.nodes[end]);
+                f(a).total_cmp(&f(b))
+            }) {
+                let u = open.swap_remove(k);
+                if u == end {
+                    break;
+                }
+                for &v in &links[u] {
+                    let nd = dist[u] + flat(self.nodes[u], self.nodes[v]);
+                    if nd < dist[v] {
+                        dist[v] = nd;
+                        prev[v] = u;
+                        if !open.contains(&v) {
+                            open.push(v);
+                        }
+                    }
+                }
+            }
+            if dist[end].is_infinite() {
+                self.route.clear();
+                return None;
+            }
+            let mut path = vec![end];
+            while let Some(&last) = path.last() {
+                if prev[last] == usize::MAX {
+                    break;
+                }
+                path.push(prev[last]);
+            }
+            path.reverse();
+            self.route = path;
+        }
+        // Drop waypoints already reached or that can be skipped with a clear walk.
+        while self.route.len() > 1 {
+            let reached = feet.truncate().distance(self.nodes[self.route[0]].truncate()) < 56.;
+            let skip = self.body_clear(world, feet, self.nodes[self.route[1]]);
+            if reached || skip {
+                self.route.remove(0);
+            } else {
+                break;
+            }
+        }
+        let next = self.nodes[*self.route.first()?];
+        let d = (next - feet).truncate();
+        (d.length() > 8.).then(|| d.normalize_or_zero())
     }
     fn walk(&mut self, world: &World, wish: Vec2, speed: f32) {
         for turn in [0_f32, 0.6, -0.6, 1.2, -1.2] {
@@ -1028,6 +1615,11 @@ impl Duchess {
                 break;
             }
         }
+    }
+    /// Frame of the `raise` clip while the Duchess holds the player.
+    pub fn bite_frame(&self) -> Option<f32> {
+        (self.controlled() && self.state.stage == Stage::Fighting && self.state.action == Action::Bite)
+            .then(|| self.state.clock / self.timing.frame(Action::Bite, 1.))
     }
     pub fn camera(&self, world: &World) -> Option<crate::cinematic::Camera> {
         if !self.cinematic() {
@@ -1094,6 +1686,13 @@ struct Decoration {
     scale: f32,
     prop: crate::weapons::Prop,
 }
+/// Native root motion of `walk_normal` (109.3 over 1.0 s) and `run` (183.6 over 0.7 s).
+const WALK_SPEED: f32 = 109.3;
+const RUN_SPEED: f32 = 183.6 / 0.7;
+/// `turnspeed 15` degrees per 20 Hz actor tick.
+const TURN_RATE: f32 = 15. * std::f32::consts::PI / 180. / 0.05;
+/// Native run_away root motion: 299.2 units over the 0.55 s clip.
+const PHASE_SPEED: f32 = 299.2 / 0.55;
 #[derive(Clone, Copy)]
 struct TrailPose {
     at: f32,
@@ -1144,9 +1743,6 @@ impl PhaseTrail {
         } else {
             self.poses.push_back(now);
         }
-        while self.poses.len() > 10 {
-            self.poses.pop_front();
-        }
         self.previous = Some(now);
     }
 }
@@ -1195,7 +1791,7 @@ impl Art {
             a,
             "c_duchess",
             &[
-                "idle_1", "run", "run_away", "attack_1", "raise", "attack_2", "attack_3",
+                "idle_1", "run", "walk_normal", "walk_stop_scream", "run_away", "attack_1", "raise", "attack_2", "attack_3",
                 "attack_4", "pain1", "death",
             ],
             &specs,
@@ -1330,13 +1926,16 @@ impl Art {
         }
         if d.state.stage != Stage::Waiting {
             let (clip, time, looping) =
-                if matches!(d.state.stage, Stage::Expanding | Stage::Introduction) {
+                if d.state.stage == Stage::Expanding && d.state.time >= 3. {
+                    // Duchess_Grow: she runs out of the fireplace while growing to full size.
+                    ("run", d.state.time - 3., true)
+                } else if matches!(d.state.stage, Stage::Expanding | Stage::Introduction) {
                     ("idle_1", d.state.time, true)
                 } else {
                     (
                         d.state.action.clip(),
                         d.state.clock,
-                        d.state.action == Action::Chase || d.state.action == Action::Phase,
+                        matches!(d.state.action, Action::Chase | Action::Walk | Action::Phase),
                     )
                 };
             let grow = if d.state.stage == Stage::Expanding {
@@ -1358,15 +1957,27 @@ impl Art {
                 } else {
                     &["cap_head"][..]
                 };
-            // The phase body and its afterimages belong in the translucent pass.
-            if d.state.action != Action::Phase {
+            // Native PHASE_DODGE (ai/c_duchess.st) only adds `surface all +skin1` and the Phase
+            // behaviour's trail copies: her own body stays an ordinary opaque model (native
+            // recording 2026-11-25_01-01-29), so it is drawn like every other action.
+            {
+                let scales: Vec<_> = (d.state.stage == Stage::Fighting)
+                    .then(|| growth(d.state.action, d.state.clock / d.timing.frame(d.state.action, 1.)))
+                    .flatten()
+                    .into_iter()
+                    .collect();
+                self.duchess.bone_scales(&scales);
                 self.duchess.draw_filtered(
                     clip,
                     time,
                     looping,
                     Transform {
                         translation: pos,
-                        rotation: Quat::from_rotation_z(d.state.yaw),
+                        rotation: Quat::from_rotation_z(if d.state.stage == Stage::Expanding {
+                            -std::f32::consts::FRAC_PI_2
+                        } else {
+                            d.state.yaw
+                        }),
                     },
                     grow,
                     fullbright,
@@ -1388,11 +1999,30 @@ impl Art {
                     1.
                 };
                 let mut pos = d.points[start].lerp(d.points[goal], f);
+                // Face the way they walk in, then the room's centre once standing.
+                let heading = d.points[goal] - d.points[start];
+                let mut yaw = if f < 1. && heading.truncate().length_squared() > 1. {
+                    heading.y.atan2(heading.x)
+                } else {
+                    2.4
+                };
+                let (mut clip, mut clip_time, mut looping) =
+                    (if f < 1. { "walk" } else { "idle" }, d.state.time, true);
+                if goal == "billstand" && d.state.stage == Stage::Well {
+                    // Bill waves at the well to open it (script: talk_no).
+                    let t = d.state.time - 1.5;
+                    if t >= 0. {
+                        (clip, clip_time, looping) = ("talk_no", t, false);
+                    }
+                }
                 if goal == "turtlestand" && matches!(d.state.stage, Stage::Well | Stage::Complete) {
                     let t = ((d.state.time - 2.) / 1.).clamp(0., 1.);
                     if d.state.stage == Stage::Complete || t >= 1. {
                         continue;
                     }
+                    let jump = d.points["jumpinthewell"] - d.points["turtle_jump_pos"];
+                    yaw = jump.y.atan2(jump.x);
+                    (clip, clip_time, looping) = ("jump", d.state.time - 2., false);
                     pos = d.points["turtle_jump_pos"].lerp(vec3(320., 224., -120.), t)
                         + Vec3::Z * (120. * (std::f32::consts::PI * t).sin());
                 }
@@ -1400,12 +2030,12 @@ impl Art {
                     actor.show_attachments(d.state.shell_returned);
                 }
                 actor.draw(
-                    if f < 1. { "walk" } else { "idle" },
-                    d.state.time,
-                    true,
+                    clip,
+                    clip_time,
+                    looping,
                     Transform {
                         translation: pos,
-                        rotation: Quat::from_rotation_z(2.4),
+                        rotation: Quat::from_rotation_z(yaw),
                     },
                     1.,
                     fullbright,
@@ -1414,21 +2044,26 @@ impl Art {
         }
         if d.cinematic() {
             let mut p = d.points["fuck_pos"];
+            let (mut clip, mut clip_time, mut looping) = ("idle_base_02", d.state.time, true);
+            let mut yaw = std::f32::consts::FRAC_PI_2;
             if matches!(d.state.stage, Stage::Rescue | Stage::Farewell | Stage::Well) {
                 p = d.points["alice_end_pos"];
                 if d.state.stage == Stage::Well && d.state.time > 3.5 {
                     let t = ((d.state.time - 3.5) / 1.5).min(1.);
                     p = d.points["turtle_jump_pos"].lerp(vec3(320., 224., -120.), t)
                         + Vec3::Z * (100. * (std::f32::consts::PI * t).sin());
+                    let jump = d.points["jumpinthewell"] - d.points["turtle_jump_pos"];
+                    yaw = jump.y.atan2(jump.x);
+                    (clip, clip_time, looping) = ("jump", d.state.time - 3.5, false);
                 }
             }
             self.alice.draw(
-                "idle_base_02",
-                d.state.time,
-                true,
+                clip,
+                clip_time,
+                looping,
                 Transform {
                     translation: p,
-                    rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+                    rotation: Quat::from_rotation_z(yaw),
                 },
                 1.,
                 fullbright,
@@ -1469,13 +2104,19 @@ impl Art {
         atmosphere: &crate::environment::Atmosphere,
     ) {
         let active = matches!(d.state.stage, Stage::Fighting | Stage::Dying);
+        // Native Phase (FUN_100443d0) drops a copy every 0.1 s while it runs, first on tick one;
+        // it ends within 96 units of the goal, so no extra gate is needed.
         let phase = active && d.state.action == Action::Phase;
         let pose = Transform {
             translation: d.state.feet,
             rotation: Quat::from_rotation_z(d.state.yaw),
         };
-        self.trail
-            .sample(d.state.time, phase.then_some((d.state.clock, pose)));
+        // `state.time` only runs in cinematic stages, so fade against the actor clock, which
+        // advances every simulation step while she fights.
+        self.trail.sample(
+            d.state.ai_clock + d.state.ai_tick,
+            phase.then_some((d.state.clock, pose)),
+        );
         if active {
             if self.effect_clock.is_none_or(|(action, clock, attacks)| {
                 action != d.state.action || d.state.clock < clock || attacks != d.state.attacks
@@ -1488,7 +2129,7 @@ impl Art {
             self.duchess.draw_effects(
                 clip,
                 d.state.clock,
-                matches!(d.state.action, Action::Chase | Action::Phase),
+                matches!(d.state.action, Action::Chase | Action::Walk | Action::Phase),
                 pose,
                 1.,
                 camera,
@@ -1525,22 +2166,24 @@ impl Art {
                     );
                 }
             }
-            // Oldest silhouettes first; a continuous current silhouette replaces blinking.
+            // Oldest silhouettes first. Native (fgame Phase behavior, FUN_100443d0): each
+            // fx_duchess_trail copy is sent the `fadeout` event with fadetime = its 1.0 s lifetime.
+            // That handler (FUN_10067e80) lowers entity alpha by FRAMETIME/fadetime every frame, so
+            // alpha falls linearly from 1 to 0 over the copy's life and the entity is then removed.
             for p in &self.trail.poses {
-                let opacity = (1. - (d.state.time - p.at)).clamp(0., 1.) * 0.22;
+                let alpha = (1. - (self.trail.time - p.at)).clamp(0., 1.);
+                // Drawn through the `trail` shader (speckled texture, turb, entity alpha).
                 self.phase_model
-                    .draw_afterimage("run_away", p.clock, p.transform, opacity);
+                    .draw_lit_afterimage("run_away", p.clock, p.transform, alpha, 0.45);
             }
             if phase {
-                self.phase_model
-                    .draw_afterimage("run_away", d.state.clock, pose, 0.65);
                 if let Some(grip) =
                     self.duchess
                         .looping_tag("tag_weapon", "run_away", d.state.clock, pose, 1.)
                 {
                     for mesh in self.gun.meshes_at(grip, 1., true, 0., false) {
                         for vertex in &mut mesh.vertices {
-                            vertex.color = [32, 32, 32, 166];
+                            vertex.color = [255, 255, 255, 255];
                         }
                         crate::render_fx::effect(mesh, crate::materials::Blend::Alpha);
                     }
@@ -1592,17 +2235,6 @@ impl Art {
                 camera,
                 atmosphere,
             );
-        }
-        if d.state.stage == Stage::Expanding {
-            for i in 0..20 {
-                let t = (d.state.time + i as f32 * 0.13) % 1.;
-                crate::render_fx::sphere(
-                    vec3((i as f32 * 3.).sin() * 25., 930., 40. + t * 180.) + d.group_offset(0),
-                    3. + t * 6.,
-                    None,
-                    Color::new(1., 0.35, 0.08, 1. - t),
-                );
-            }
         }
         gl_use_default_material();
     }
@@ -1718,6 +2350,20 @@ impl Duchess {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn attack_growth_follows_the_tiki_controller_events() {
+        let head = |f| growth(Action::Bite, f).unwrap();
+        assert_eq!(head(9.9), ("Bip01 Head", 1.));
+        assert!((head(10.).1 - 1.1).abs() < 1e-6 && (head(19.5).1 - 2.).abs() < 1e-6);
+        assert_eq!(head(59.).1, 2.);
+        assert_eq!((head(60.).1, head(65.).1, head(67.).1), (1.8, 1.2, 1.));
+        let arm = |f| growth(Action::Smack, f).unwrap();
+        assert_eq!(arm(0.5).1, 1.);
+        assert!((arm(4.).1 - 1.8).abs() < 1e-6 && arm(13.).1 == 1.8);
+        assert_eq!((arm(14.).1, arm(16.).1, arm(17.).1), (1.6, 1.2, 1.));
+        assert!(growth(Action::Pepper, 5.).is_none());
+    }
     use super::*;
     #[test]
     fn phase_trail_tracks_motion_at_fixed_intervals_and_expires() {
@@ -1787,7 +2433,7 @@ mod tests {
     }
     fn boss() -> Duchess {
         let clips = [
-            "idle_1", "run", "run_away", "attack_1", "raise", "attack_2", "attack_3", "attack_4",
+            "idle_1", "run", "walk_normal", "walk_stop_scream", "run_away", "attack_1", "raise", "attack_2", "attack_3", "attack_4",
             "pain1", "death",
         ]
         .into_iter()
@@ -1800,7 +2446,7 @@ mod tests {
                 coop: None,
                 stage: Stage::Fighting,
                 time: 0.,
-                action: Action::Chase,
+                action: Action::Walk,
                 clock: 0.,
                 health: 600.,
                 feet: Vec3::ZERO,
@@ -1822,17 +2468,35 @@ mod tests {
                 accumulator: 0.,
                 home: Vec3::ZERO,
                 notarget: false,
+                detour: 0.,
+                stuck: 0,
+                clear_time: 0.,
+                dodge_goal: None,
+                anim_done: false,
+                ai_tick: 0.,
+                ai_clock: 0.,
+                sight: false,
+                sight_next: 0.,
+                rng: 0x9e37_79b9,
             },
             timing: Timing {
                 intro_tracks: vec![],
                 clips,
                 death_focus: vec![Vec3::Z * 100.],
+                bite_tags: Vec::new(),
             },
             objects: vec![],
             groups: vec![],
             points: BTreeMap::new(),
             pickup_id: "potears3:21".into(),
             essence_origins: [vec3(1000., 1000., 0.); 4],
+            nodes: Vec::new(),
+            dodge_nodes: Vec::new(),
+            links: None,
+            native: None,
+            route: Vec::new(),
+            route_age: 0.,
+            fires: Vec::new(),
         }
     }
     fn floor() -> World {
@@ -1915,6 +2579,20 @@ mod tests {
         assert!(!d.controlled());
     }
     #[test]
+    fn carrying_the_victim_never_turns_the_duchess() {
+        let mut d = boss();
+        d.action(Action::Bite);
+        d.state.yaw = 0.7;
+        let mut p = Player::new(vec3(60., 20., 0.));
+        let mut f = Feedback::default();
+        for _ in 0..30 {
+            d.step(&floor(), &mut p, &mut f);
+            // Wherever Alice is carried, the bite must not swing her round.
+            p.feet += vec3(-3., 5., 0.);
+        }
+        assert_eq!(d.state.yaw, 0.7);
+    }
+    #[test]
     fn attack_resume_keeps_cues_projectiles_and_damage() {
         let mut d = boss();
         d.action(Action::Pig);
@@ -1938,5 +2616,18 @@ mod tests {
             serde_json::to_value(d.state).unwrap(),
             serde_json::to_value(resumed.state).unwrap()
         );
+    }
+}
+#[cfg(test)]
+mod pth_tests {
+    #[test]
+    fn potears3_path_file_links_match_the_original_graph() {
+        let Ok(bytes) = std::fs::read(std::env::var("POTEARS3_PTH").unwrap_or_default()) else { return };
+        let (nodes, links) = super::parse_pth(&bytes).expect("pth parses");
+        assert_eq!(nodes.len(), 60);
+        assert_eq!(links[0], vec![1, 9, 10, 47, 51]);
+        assert_eq!(links[32], vec![18, 17, 59]);
+        assert_eq!(links[59], vec![2, 3, 45, 32]);
+        assert_eq!(links.iter().map(Vec::len).sum::<usize>(), 290);
     }
 }

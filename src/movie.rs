@@ -343,12 +343,12 @@ pub async fn play(
                 ..Default::default()
             },
         );
-        skip.draw(ui, if input.using_pad { "A" } else { "Enter" });
+        skip.draw(ui, &if input.using_pad { ("A").to_string() } else { "Enter".into() });
         if !active {
-            ui.paused(if input.using_pad {
-                "Start to resume film"
+            ui.paused(&if input.using_pad {
+                ("Start to resume film").to_string()
             } else {
-                "P to resume film"
+                "P to resume film".into()
             });
         }
         next_frame().await;

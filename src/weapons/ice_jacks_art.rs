@@ -6,7 +6,17 @@ use crate::{
 use anyhow::{Context, Result};
 use macroquad::prelude::*;
 use std::collections::BTreeMap;
-fn shell_frame(age: f32) -> (usize, f32) {
+/// Prop indices: 0 idle, 1 up, 2 down.
+fn shell_frame(age: f32, phantasm: bool) -> (usize, f32) {
+    if phantasm {
+        return if age >= 3. {
+            (1, age - 3.)
+        } else if age >= 1. {
+            (0, age - 1.)
+        } else {
+            (2, age)
+        };
+    }
     if age >= 8. {
         (2, age - 8.)
     } else if age >= 6.5 {
@@ -54,7 +64,7 @@ impl Art {
             material.bind();
             art.wand(pose, 1., 2., true);
             if on {
-                art.held_mist(pose, 1., 2., eye);
+                art.held_mist(pose, 1., 2., eye, true);
             }
             gl_use_default_material();
             set_default_camera();
@@ -99,7 +109,10 @@ impl Art {
             jacks.push(Prop::load(a, name, specs)?);
         }
         let mut stream =
-            Attached::load(a, "w_icewand", specs)?.context("Ice Wand emitters missing")?;
+            Attached::load(a, "w_icewand", specs)?
+                .context("Ice Wand emitters missing")?
+                // Engine `.spr` sprites: half-extent is texture width / 2 times the emitter scale.
+                .engine_sprite_size();
         for name in [
             "cubes",
             "smoker",
@@ -142,7 +155,9 @@ impl Art {
     pub fn wand(&mut self, pose: Transform, scale: f32, time: f32, fullbright: bool) {
         self.wand.draw_frame(pose, scale, fullbright, time, true);
     }
-    pub fn held_mist(&mut self, pose: Transform, scale: f32, time: f32, eye: Vec3) {
+    /// `blast` also runs the fire-state emitters (`smoker`, `smoker2`, `cubes`): the wand
+    /// Alice pulls out during `wand_idle1` streams ice for as long as it is attached.
+    pub fn held_mist(&mut self, pose: Transform, scale: f32, time: f32, eye: Vec3, blast: bool) {
         self.idle.draw(
             time,
             scale,
@@ -150,7 +165,9 @@ impl Art {
                 translation: self.wand.point(pose, tag.unwrap_or("tag_barrel"), scale),
                 rotation: pose.rotation,
             },
-            |name, _, _| name == "ice_effect",
+            |name, _, _| {
+                name == "ice_effect" || (blast && matches!(name, "smoker" | "smoker2" | "cubes"))
+            },
             eye,
             &self.atmosphere.borrow(),
         );
@@ -232,7 +249,8 @@ impl Art {
         }
         if let Some(s) = &ice.shell {
             let age = s.age as f32;
-            let (index, time) = shell_frame(age);
+            let phantasm = s.phantasm;
+            let (index, time) = shell_frame(age, phantasm);
             let pose = Transform {
                 translation: s.origin,
                 rotation: Quat::from_rotation_z(s.yaw),
@@ -245,14 +263,14 @@ impl Art {
                 age,
                 1.,
                 |birth, tag| {
-                    let (i, t) = shell_frame(birth);
+                    let (i, t) = shell_frame(birth, phantasm);
                     Transform {
                         translation: self.shell[i].point_at(pose, tag.unwrap_or("tag_1"), t),
                         rotation: pose.rotation,
                     }
                 },
                 |name, birth, _| {
-                    let (index, t) = shell_frame(birth);
+                    let (index, t) = shell_frame(birth, phantasm);
                     let frame = (t / self.shell[index].model.frame_time) as usize;
                     let large = name
                         .strip_prefix("smoke")

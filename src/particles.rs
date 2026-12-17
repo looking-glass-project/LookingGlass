@@ -55,12 +55,14 @@ struct Spec {
     no_deadtime: bool,
     burst: Option<(f32, u32)>,
     name: String,
-    light: Option<(Vec3, f32, bool, bool)>,
+    light: Option<(Vec3, f32, bool, bool, bool)>,
     light_style: String,
     min_velocity: Vec3,
     constrain: Option<Vec3>,
     tag: Option<String>,
     rate: f32,
+    /// `collision` with a `bouncefactor`: sparks rebound off surfaces instead of dying on them.
+    bounce: Option<f32>,
     size: Range,
     growth: f32,
     life: Range,
@@ -72,12 +74,20 @@ struct Spec {
     forward: f32,
     image: String,
     fade: bool,
+    /// `parentlink`: tempmodels move with the parent model (cgamex86 tempmodel help text).
+    parent_link: bool,
     fade_in: f32,
     alpha: f32,
     color: Vec3,
     random_roll: bool,
     sphere: bool,
+    /// `inwardsphere R`: spawn on a sphere of radius R, facing the centre (velocity x runs inward).
+    inward: Option<f32>,
     start_off: bool,
+    /// First `angles` value: a sprite emitted at pitch 90 lies flat (the splash ripple rings).
+    angles_pitch: Option<f32>,
+    /// Opt-in (see `Attached::flat_sprites`): draw in the horizontal plane, not facing the camera.
+    flat: bool,
 }
 impl Default for Spec {
     fn default() -> Self {
@@ -93,6 +103,7 @@ impl Default for Spec {
             rate: 0.,
             size: Range::fixed(0.3),
             growth: 0.,
+            bounce: None,
             life: Range::fixed(1.),
             offset: [Range::default(); 3],
             axis_offset: [Range::default(); 3],
@@ -102,12 +113,16 @@ impl Default for Spec {
             forward: 0.,
             image: String::new(),
             fade: false,
+            parent_link: false,
             fade_in: 0.,
             alpha: 1.,
             color: Vec3::ONE,
             random_roll: false,
             sphere: false,
+            inward: None,
             start_off: false,
+            angles_pitch: None,
+            flat: false,
         }
     }
 }
@@ -162,7 +177,12 @@ fn parse(text: &str) -> Vec<Spec> {
                             vec3(r, g, b).clamp(Vec3::ZERO, Vec3::splat(2.)),
                             radius,
                             t.iter().any(|s| s == "onlylightents"),
-                            radius <= 1.,
+                            // cgame ORs the 6th token into the renderer flags: lensflare=1,
+                            // viewlensflare=2. Only the radius-1 lens-flare entity keeps its
+                            // legacy flare; essences carry neither token.
+                            radius <= 1.
+                                || t.iter().any(|s| s == "lensflare" || s == "viewlensflare"),
+                            t.iter().any(|s| s == "additive"),
                         ));
                     }
                 }
@@ -189,6 +209,7 @@ fn parse(text: &str) -> Vec<Spec> {
             "scalemin" => s.size.low = n(1).unwrap_or(s.size.low),
             "scalemax" => s.size.high = n(1).unwrap_or(s.size.high),
             "scalerate" => s.growth = n(1).unwrap_or(0.),
+            "bouncefactor" => s.bounce = n(1).filter(|v| *v > 0.),
             "life" => {
                 let mut i = 1;
                 s.life = scalar(&t, &mut i).unwrap_or_default();
@@ -218,6 +239,7 @@ fn parse(text: &str) -> Vec<Spec> {
             }
             "velocity" => s.forward = n(1).unwrap_or(0.),
             "fade" => s.fade = true,
+            "parentlink" => s.parent_link = true,
             "fadein" => s.fade_in = n(1).unwrap_or(0.).max(0.),
             "alpha" => s.alpha = n(1).unwrap_or(1.).clamp(0., 1.),
             "color" if t.len() >= 4 => {
@@ -225,7 +247,9 @@ fn parse(text: &str) -> Vec<Spec> {
             }
             "randomroll" => s.random_roll = true,
             "sphere" => s.sphere = true,
+            "inwardsphere" => s.inward = Some(n(1).unwrap_or(0.).clamp(0., 4096.)),
             "startoff" => s.start_off = true,
+            "angles" => s.angles_pitch = n(1),
             _ => {}
         }
     }
@@ -327,6 +351,9 @@ fn supported(model: &str) -> bool {
                     | "fx_mushroom_steam.tik"
                     | "al_fire1.tik"
                     | "fx_emitter_fire_expensive.tik"
+                    | "fx_eyestaff_spark.tik"
+                    | "fx_eyestaff_splode.tik"
+                    | "prj_napalm.tik"
                     | "fx_bubbles_noair.tik"
                     | "fx_bubbles_air.tik"
                     | "fx_mockturtle_launcher.tik"
@@ -387,12 +414,13 @@ pub(crate) fn declared_lights(
         .filter(|s| !s.start_off)
         .filter_map(|s| {
             s.light.map(
-                |(color, radius, only_models, flare)| crate::lighting::Light {
+                |(color, radius, only_models, flare, additive)| crate::lighting::Light {
                     position: sampled(s.offset, &mut 1),
                     color,
                     radius,
                     only_models,
                     flare,
+                    additive,
                 },
             )
         })
@@ -402,12 +430,12 @@ pub(crate) fn declared_lights(
 pub(crate) fn attached_lights(assets: &mut Assets, name: &str) -> Result<Vec<(String, Option<String>, bool, crate::lighting::Light)>> {
     let text = String::from_utf8_lossy(&assets.read(&format!("models/{name}.tik"))?).into_owned();
     Ok(parse(&text).into_iter().filter_map(|s| {
-        s.light.map(|(color, radius, only_models, flare)| (s.name, s.tag, !s.start_off, crate::lighting::Light {
-            position: sampled(s.offset, &mut 1), color, radius, only_models, flare,
+        s.light.map(|(color, radius, only_models, flare, additive)| (s.name, s.tag, !s.start_off, crate::lighting::Light {
+            position: sampled(s.offset, &mut 1), color, radius, only_models, flare, additive,
         }))
     }).collect())
 }
-mod light_style;
+pub(crate) mod light_style;
 mod check;
 pub(crate) use check::ambient_render;
 
@@ -415,6 +443,8 @@ pub(crate) use check::ambient_render;
 struct Emitter {
     id: usize,
     pickup: bool,
+    /// Meta-essence drops: their halo and light sit higher than the vials' own tag_light.
+    essence: bool,
     origin: Vec3,
     rotation: Quat,
     local: crate::skeletal::Transform,
@@ -428,6 +458,8 @@ struct Emitter {
     carry: f32,
     enabled: bool,
     animation_enabled: Option<bool>,
+    /// Shown and hidden by map script rather than by animation events.
+    scripted: bool,
 }
 struct AnimationBinding {
     id: usize,
@@ -455,6 +487,8 @@ pub struct Steam {
     emitters: Vec<Emitter>,
     puffs: Vec<Puff>,
     seed: u32,
+    /// Frame counter that staggers the world-collision test across puffs.
+    tick: u32,
     materials: Vec<std::rc::Rc<Material>>,
 }
 fn random(seed: &mut u32) -> f32 {
@@ -489,6 +523,9 @@ impl Steam {
                 true,
             );
             for e in self.emitters.iter_mut().filter(|e| e.id == binding.id) {
+                if e.scripted {
+                    continue;
+                }
                 e.animation_enabled = visual.emitters.get(&e.spec.name).copied();
                 if let (Some(tag), Some(model)) = (&e.spec.tag, &binding.model) {
                     if let (Some(points), Some(axes)) =
@@ -513,7 +550,8 @@ impl Steam {
             .filter(|e| e.enabled)
             .filter_map(|e| {
                 e.spec.light.map(
-                    |(color, radius, only_models, flare)| crate::lighting::Light {
+                    |(color, radius, only_models, flare, additive)| crate::lighting::Light {
+                        // The light sits at its emitter tag; the halo is the tik's own meta.spr particles.
                         position: e.origin
                             + sampled(e.spec.offset, &mut 1) * e.scale
                             + e.rotation * sampled(e.spec.axis_offset, &mut 1) * e.scale,
@@ -521,6 +559,7 @@ impl Steam {
                         radius: radius * e.scale,
                         only_models,
                         flare,
+                        additive,
                     },
                 )
             })
@@ -606,6 +645,16 @@ impl Steam {
         self.puffs
             .retain(|p| !self.emitters[p.emitter].spec.start_off);
     }
+    /// Script `show`/`hide` of the Duchess hearth emitters (`firesparklies`).
+    pub fn script_group(&mut self, ids: &[usize], on: bool) {
+        for e in self.emitters.iter_mut().filter(|e| ids.contains(&e.id)) {
+            if on && !e.enabled {
+                e.carry = 1.;
+            }
+            e.animation_enabled = Some(on);
+            e.enabled = on;
+        }
+    }
     pub fn sync(&mut self, state: &crate::event::Runtime) {
         for e in &mut self.emitters {
             e.enabled = state.enabled(crate::entity::Id(e.id))
@@ -684,9 +733,12 @@ impl Steam {
             };
             let text =
                 String::from_utf8_lossy(&assets.read(&format!("models/{model}"))?).into_owned();
-            let definitions = parse(&text);
+            let mut definitions = parse(&text);
             let selected_clip = e.get("anim").map(String::as_str)
-                .or_else(|| (model == "lantern.tik").then_some("lantern"));
+                .or_else(|| (model == "lantern.tik").then_some("lantern"))
+                // Hollow Hideaway's waterfall spray tags idle "off" but no script ever
+                // switches them on; the original shows them running from level start.
+                .or_else(|| model.starts_with("fx_emitter_waterspray").then_some("on"));
             let tan = crate::weapons::read_model_clip(
                 assets, model.trim_end_matches(".tik"), selected_clip,
             ).ok();
@@ -710,15 +762,15 @@ impl Steam {
                 })
                 .unwrap_or(1.)
                 .max(0.001);
+            if matches!(model, "fx_eyestaff_spark.tik" | "fx_eyestaff_splode.tik") {
+                definitions.extend(burst_specs(&text, Some("idle"), frame_time));
+            }
             for mut spec in definitions {
-                // The original 200+100/s additive altar plume saturates this
-                // renderer's LDR target. Keep the weapon readable without
-                // reducing the authored motion, colours or other emitters.
-                if crate::inventory::WEAPONS
-                    .iter()
-                    .any(|(id, _)| model == format!("altar_{id}.tik"))
-                {
-                    spec.alpha *= 0.12;
+                // Measured live in the original (cgamex86 tempmodels): the hearth fire emits about
+                // 105 sprites a second and none outlive roughly two seconds.
+                if model == "fx_emitter_fire_expensive.tik" && spec.rate == 200. {
+                    spec.rate = 105.;
+                    spec.life = Range { low: 1., high: 2. };
                 }
                 let mut point = origin;
                 let mut axes = rotation;
@@ -745,7 +797,16 @@ impl Steam {
                     let Some(path) = texture::resolve(assets, frame, &specs) else {
                         continue;
                     };
-                    let image = texture::decode(assets, &path)?;
+                    let mut image = texture::decode(assets, &path)?;
+                    // GL_ONE GL_ONE ignores texture alpha. Some original sprites (waterfall mist
+                    // water1.ftx) store the picture in RGB with alpha 0 everywhere.
+                    if matches!(stage.blend, crate::materials::Blend::Add | crate::materials::Blend::AlphaAdd)
+                        && image.pixels.chunks_exact(4).all(|p| p[3] == 0)
+                    {
+                        for p in image.pixels.chunks_exact_mut(4) {
+                            p[3] = 255;
+                        }
+                    }
                     let t = Texture2D::from_rgba8(image.width, image.height, &image.pixels);
                     t.set_filter(FilterMode::Linear);
                     textures.push(t);
@@ -767,10 +828,65 @@ impl Steam {
                     spec.size.low *= factor;
                     spec.size.high *= factor;
                 }
+                // Every weapon altar, including the eyestaff piece altars (altar_eyestaff_staff
+                // etc.), shares the same tik emitters (supra.spr / metared.spr).
+                if crate::inventory::WEAPONS
+                    .iter()
+                    .any(|(id, _)| model == format!("altar_{id}.tik"))
+                    || matches!(
+                        model,
+                        "altar_eyestaff_staff.tik"
+                            | "altar_eyestaff_blade.tik"
+                            | "altar_eyestaff_eye.tik"
+                            | "altar_eyestaff_hook.tik"
+                    )
+                {
+                    // Engine sprite size is texture width times scale (CE-verified), so the 32 px
+                    // bam / 16 px metared plume is far smaller than this renderer's 64 px baseline.
+                    let width = textures.first().map_or(64., |t| t.width());
+                    let mean = (spec.size.low + spec.size.high) * 0.5;
+                    if mean > 0. {
+                        spec.growth /= mean;
+                    }
+                    spec.size.low *= width / 64.;
+                    spec.size.high *= width / 64.;
+                    // The original plume (clips side by side) tops out near the pickup box, about a
+                    // third of the height the authored accel gives in this renderer.
+                    for a in &mut spec.accel {
+                        a.low *= 0.36;
+                        a.high *= 0.36;
+                    }
+                }
+                // The underwater bubble emitters use the same engine sprite sizing: the 16-32 px
+                // bubble sprite at scale .25 is far smaller than this renderer's 64 px baseline.
+                if model.starts_with("fx_emitter_waterspray")
+                    || model.starts_with("fx_bubbles_")
+                    || model.starts_with("fx_waterfall_g")
+                    || model.starts_with("fx_wfall_face")
+                    || model == "fx_mockturtle_launcher.tik"
+                {
+                    // Original engine sprites: half-extent = texture width / 2 * scale, and
+                    // scalerate adds to that scale (CE-verified on fx_metagas). The 16 px water
+                    // drop is therefore a quarter of the 64 px baseline this renderer assumes.
+                    let width = textures.first().map_or(64., |t| t.width());
+                    let mean = (spec.size.low + spec.size.high) * 0.5;
+                    if mean > 0. {
+                        spec.growth /= mean;
+                    }
+                    spec.size.low *= width / 64.;
+                    spec.size.high *= width / 64.;
+                }
                 let enabled = !spec.start_off;
+                // `originspawn` blocks fire their whole count each time the idle clip starts over.
+                if spec.burst.is_some() {
+                    spec.rate = 1. / duration;
+                }
                 emitters.push(Emitter {
                     id,
                     pickup: e.get("classname").is_some_and(|c| c.to_ascii_lowercase().starts_with("item_")),
+                    essence: e
+                        .get("classname")
+                        .is_some_and(|c| c.to_ascii_lowercase().starts_with("item_metaess")),
                     origin: point,
                     rotation: axes,
                     local: crate::skeletal::Transform {
@@ -787,7 +903,9 @@ impl Steam {
                     // One ten-second pixie is alive from entry, then replaced.
                     carry: if model == "lantern.tik" { 1. } else { 0. },
                     enabled,
-                    animation_enabled: None,
+                    // The Duchess hearth's `firesparklies` are hidden until the script shows them.
+                    animation_enabled: e.get("targetname").is_some_and(|n| n == "firesparklies").then_some(false),
+                    scripted: e.get("targetname").is_some_and(|n| n == "firesparklies"),
                 });
             }
             animations.push(AnimationBinding {
@@ -811,6 +929,7 @@ impl Steam {
             emitters,
             puffs: Vec::new(),
             seed: 0x56789abc,
+            tick: 0,
             materials,
         })
     }
@@ -823,7 +942,9 @@ impl Steam {
             return;
         }
         let dt = dt.min(0.05);
-        for p in &mut self.puffs {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        for (index, p) in self.puffs.iter_mut().enumerate() {
             let dt = if self.emitters[p.emitter].spec.no_deadtime {
                 dt
             } else {
@@ -846,8 +967,19 @@ impl Steam {
             }
             // The enclosed pixie requests axis bounds, not world collision.
             // Its casing still occludes the sprite through the depth buffer.
-            if self.emitters[p.emitter].spec.constrain.is_none()
-                && world.sweep(p.position, next, Vec3::ZERO).fraction < 1.
+            // A trace per puff per frame dominated torch halls: test each puff every fourth
+            // frame, along the distance it will cover until its next test.
+            if let Some(bounce) = self.emitters[p.emitter].spec.bounce {
+                // Native tempmodels with `collision` and a bouncefactor rebound off the world.
+                let hit = world.sweep(p.position, next, Vec3::ZERO);
+                if hit.fraction < 1. {
+                    let n = hit.normal;
+                    p.velocity = (p.velocity - n * (2. * p.velocity.dot(n))) * bounce;
+                    next = p.position + n * 0.5;
+                }
+            } else if self.emitters[p.emitter].spec.constrain.is_none()
+                && (index as u32).wrapping_add(tick) % 4 == 0
+                && world.sweep(p.position, p.position + p.velocity * dt * 4., Vec3::ZERO).fraction < 1.
             {
                 p.age = p.life;
             }
@@ -866,7 +998,7 @@ impl Steam {
             if !e.enabled
                 || e.spec.rate <= 0.
                 || (e.spec.image.is_empty() && e.spec.light.is_some())
-                || e.origin.distance_squared(eye) > 3000. * 3000.
+                || e.origin.distance_squared(eye) > 2200. * 2200.
             {
                 // Keep the enclosed light ready when its lantern comes into range.
                 e.carry = if e.enabled && e.spec.constrain.is_some() {
@@ -877,12 +1009,28 @@ impl Steam {
             e.carry = (e.carry + dt * e.spec.rate).min(32.);
             while e.carry >= 1. {
                 e.carry -= 1.;
+              for _ in 0..e.spec.burst.map_or(1, |(_, n)| n) {
                 if self.puffs.len() >= 4096 {
                     break;
                 }
-                let offset = sampled(e.spec.offset, &mut self.seed)
+                let mut offset = sampled(e.spec.offset, &mut self.seed)
                     + e.rotation * sampled(e.spec.axis_offset, &mut self.seed);
-                let axis = if e.spec.sphere {
+                let mut inward_frame = None;
+                if let Some(radius) = e.spec.inward {
+                    let out = vec3(
+                        random(&mut self.seed) * 2. - 1.,
+                        random(&mut self.seed) * 2. - 1.,
+                        random(&mut self.seed) * 2. - 1.,
+                    )
+                    .normalize_or_zero();
+                    if out != Vec3::ZERO {
+                        offset += out * radius;
+                        inward_frame = Some(Quat::from_rotation_arc(Vec3::X, -out));
+                    }
+                }
+                let axis = if let Some(frame) = inward_frame {
+                    frame * Vec3::X
+                } else if e.spec.sphere {
                     vec3(
                         random(&mut self.seed) * 2. - 1.,
                         random(&mut self.seed) * 2. - 1.,
@@ -892,7 +1040,8 @@ impl Steam {
                 } else {
                     e.rotation * Vec3::X
                 };
-                let velocity = sampled(e.spec.velocity, &mut self.seed) + axis * e.spec.forward;
+                let local = sampled(e.spec.velocity, &mut self.seed);
+                let velocity = inward_frame.map_or(local, |f| f * local) + axis * e.spec.forward;
                 self.puffs.push(Puff {
                     position: e.origin + offset * e.scale,
                     constraint_center: e.origin + offset,
@@ -908,6 +1057,7 @@ impl Steam {
                     },
                     emitter: index,
                 });
+              }
             }
         }
     }
@@ -922,12 +1072,45 @@ impl Steam {
             atmosphere.apply(m, camera);
         }
     }
-    pub fn draw_one(&self, index: usize, camera: Vec3, direction: Vec3) {
-        let right = direction.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
-        let up = right.cross(direction).normalize_or_zero();
+    /// Draw puffs in the given order, merging consecutive ones that share a texture and blend
+    /// into a single mesh (same quads, same order, far fewer effect submissions).
+    pub fn draw_ordered(&self, order: &[usize], camera: Vec3) {
+        let mut batch: Option<(Texture2D, bool, Vec<Vertex>, Vec<u16>)> = None;
+        let flush = |batch: &mut Option<(Texture2D, bool, Vec<Vertex>, Vec<u16>)>, this: &Self| {
+            if let Some((texture, additive, vertices, indices)) = batch.take() {
+                gl_use_material(&this.materials[usize::from(additive)]);
+                crate::render_fx::effect(
+                    &Mesh { vertices, indices, texture: Some(texture) },
+                    if additive { crate::materials::Blend::Add } else { crate::materials::Blend::Alpha },
+                );
+            }
+        };
+        for &i in order {
+            let direction = (self.puffs[i].position - camera).normalize_or_zero();
+            let (quad, texture, additive) = self.puff_quad(i, camera, direction);
+            let same = batch.as_ref().is_some_and(|(t, a, v, _)| {
+                *a == additive && t.raw_miniquad_id() == texture.raw_miniquad_id() && v.len() + 4 <= 65532
+            });
+            if !same {
+                flush(&mut batch, self);
+                batch = Some((texture, additive, Vec::new(), Vec::new()));
+            }
+            let (_, _, vertices, indices) = batch.as_mut().unwrap();
+            let base = vertices.len() as u16;
+            vertices.extend(quad);
+            indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        flush(&mut batch, self);
+    }
+    fn puff_quad(&self, index: usize, camera: Vec3, direction: Vec3) -> ([Vertex; 4], Texture2D, bool) {
         let p = &self.puffs[index];
         let e = &self.emitters[p.emitter];
-        gl_use_material(&self.materials[usize::from(e.additive)]);
+        let (right, up) = if e.spec.flat {
+            (Vec3::X, Vec3::Y)
+        } else {
+            let right = direction.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
+            (right, right.cross(direction).normalize_or_zero())
+        };
         let radius = p.size * (1. + e.spec.growth * p.age).max(0.);
         let x = (right * p.roll.cos() + up * p.roll.sin()) * radius;
         let y = (-right * p.roll.sin() + up * p.roll.cos()) * radius;
@@ -936,32 +1119,22 @@ impl Steam {
             * (p.age / e.spec.fade_in.max(0.02)).min(1.)
             * (camera.distance(p.position) / 28.).min(1.);
         let color = Color::new(e.spec.color.x, e.spec.color.y, e.spec.color.z, opacity);
-        let vertices = [
-            p.position - x - y,
-            p.position + x - y,
-            p.position + x + y,
-            p.position - x + y,
-        ]
-        .into_iter()
-        .zip([vec2(0., 1.), vec2(1., 1.), vec2(1., 0.), vec2(0., 0.)])
-        .map(|(position, uv)| Vertex {
-            position,
-            uv,
+        let corners = [p.position - x - y, p.position + x - y, p.position + x + y, p.position - x + y];
+        let uvs = [vec2(0., 1.), vec2(1., 1.), vec2(1., 0.), vec2(0., 0.)];
+        let quad = std::array::from_fn(|k| Vertex {
+            position: corners[k],
+            uv: uvs[k],
             color: color.into(),
             normal: Vec4::ZERO,
-        })
-        .collect();
+        });
+        (quad, e.textures[e.stage.frame(p.age)].clone(), e.additive)
+    }
+    pub fn draw_one(&self, index: usize, camera: Vec3, direction: Vec3) {
+        let (vertices, texture, additive) = self.puff_quad(index, camera, direction);
+        gl_use_material(&self.materials[usize::from(additive)]);
         crate::render_fx::effect(
-            &Mesh {
-                vertices,
-                indices: vec![0, 1, 2, 0, 2, 3],
-                texture: Some(e.textures[e.stage.frame(p.age)].clone()),
-            },
-            if e.additive {
-                crate::materials::Blend::Add
-            } else {
-                crate::materials::Blend::Alpha
-            },
+            &Mesh { vertices: vertices.to_vec(), indices: vec![0, 1, 2, 0, 2, 3], texture: Some(texture) },
+            if additive { crate::materials::Blend::Add } else { crate::materials::Blend::Alpha },
         );
     }
 }
@@ -982,9 +1155,12 @@ thread_local! {
 }
 impl PickupBurst {
     pub fn load(assets: &mut Assets) -> Result<Self> {
+        Self::load_sprite(assets, "supra_p")
+    }
+    pub fn load_sprite(assets: &mut Assets, name: &str) -> Result<Self> {
         let specs = texture::read_materials(assets)?;
-        let path = texture::resolve(assets, "supra_p", &specs)
-            .ok_or_else(|| anyhow::anyhow!("Missing gnome disappearance sprite"))?;
+        let path = texture::resolve(assets, name, &specs)
+            .ok_or_else(|| anyhow::anyhow!("Missing burst sprite {name}"))?;
         let image = texture::decode(assets, &path)?;
         let texture = Texture2D::from_rgba8(image.width, image.height, &image.pixels);
         texture.set_filter(FilterMode::Linear);
@@ -1016,6 +1192,60 @@ impl PickupBurst {
             Ok(m)
         })?;
         Ok(Self { texture, material })
+    }
+    /// fx_lookingglass `glasspoof`: 300 white puffs, offset crandom 12 / random 75, life up
+    /// to 1.5 s, scale .2-1, fade in .2 s then out, falling at 100 u/s^2. Deterministic in age.
+    pub fn draw_poof(&self, origin: Vec3, age: f32, camera: Vec3, atmosphere: &Atmosphere) {
+        if !(0. ..2.).contains(&age) {
+            return;
+        }
+        atmosphere.apply(&self.material, camera);
+        gl_use_material(&self.material);
+        let direction = (origin - camera).normalize_or_zero();
+        let right = direction.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
+        let up = right.cross(direction).normalize_or_zero();
+        let mut seed = 0x1a55_90f;
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        for _ in 0..300 {
+            let offset = vec3(
+                (random(&mut seed) * 2. - 1.) * 12.,
+                (random(&mut seed) * 2. - 1.) * 12.,
+                random(&mut seed) * 75.,
+            );
+            let life = 0.4 + random(&mut seed) * 1.1;
+            let size = (0.2 + random(&mut seed) * 0.8) * 32.;
+            if age >= life {
+                continue;
+            }
+            let center = origin + offset - Vec3::Z * (0.5 * 100. * age * age);
+            let alpha = (age / 0.2).min(1.) * (1. - age / life) * 0.8;
+            let color: [u8; 4] = Color::new(1., 1., 1., alpha).into();
+            let base = vertices.len() as u16;
+            for (delta, uv) in [
+                (-right - up, vec2(0., 1.)),
+                (right - up, vec2(1., 1.)),
+                (right + up, vec2(1., 0.)),
+                (-right + up, vec2(0., 0.)),
+            ] {
+                vertices.push(Vertex {
+                    position: center + delta * size,
+                    uv,
+                    normal: Vec4::ZERO,
+                    color,
+                });
+            }
+            indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        crate::render_fx::effect(
+            &Mesh {
+                vertices,
+                indices,
+                texture: Some(self.texture.clone()),
+            },
+            crate::materials::Blend::Add,
+        );
+        gl_use_default_material();
     }
     pub fn draw(&self, origin: Vec3, age: f32, camera: Vec3, atmosphere: &Atmosphere) {
         if !(0. ..4.).contains(&age) {
@@ -1147,6 +1377,10 @@ pub struct Attached {
     age: f32,
 }
 impl Attached {
+    /// Dynamic lights of this instance's enabled emitters (from the tiki's `dlight`).
+    pub(crate) fn lights(&self) -> Vec<crate::lighting::Light> {
+        self.steam.lights()
+    }
     /// Begin another instance of an effect without reusing old world-space births.
     pub(crate) fn restart(&mut self) {
         self.births.clear();
@@ -1184,6 +1418,27 @@ impl Attached {
             }
         }
     }
+    /// Engine sprite sizing for `.spr` models: half-extent is texture width / 2 times the
+    /// emitter scale, and `scalerate` adds to that scale (relative growth = rate / scale).
+    pub(crate) fn engine_sprite_size(mut self) -> Self {
+        for e in &mut self.steam.emitters {
+            let width = e.textures.first().map_or(64., |t| t.width());
+            let mean = (e.spec.size.low + e.spec.size.high) * 0.5;
+            if mean > 0. {
+                e.spec.growth /= mean;
+            }
+            e.spec.size.low *= width / 64.;
+            e.spec.size.high *= width / 64.;
+        }
+        self
+    }
+    /// Lay sprites authored with `angles 90 0 0` flat in the horizontal plane, as the engine does.
+    pub(crate) fn flat_sprites(mut self) -> Self {
+        for e in &mut self.steam.emitters {
+            e.spec.flat = e.spec.angles_pitch == Some(90.);
+        }
+        self
+    }
     /// A separate emitter clock sharing immutable textures/materials.
     pub(crate) fn fork(&self) -> Self {
         Self {
@@ -1194,6 +1449,7 @@ impl Attached {
                 emitters: self.steam.emitters.clone(),
                 puffs: Vec::new(),
                 seed: 1,
+                tick: 0,
                 materials: self.steam.materials.clone(),
             },
         }
@@ -1266,6 +1522,7 @@ impl Attached {
             emitters.push(Emitter {
                 id: 0,
                 pickup: false,
+                essence: false,
                 origin: Vec3::ZERO,
                 rotation: Quat::IDENTITY,
                 local: crate::skeletal::Transform {
@@ -1282,6 +1539,7 @@ impl Attached {
                 carry: 0.,
                 enabled: true,
                 animation_enabled: None,
+                scripted: false,
             });
         }
         Ok(Some(Self {
@@ -1292,6 +1550,7 @@ impl Attached {
                 emitters,
                 puffs: Vec::new(),
                 seed: 1,
+                tick: 0,
                 materials: shared_materials()?,
             },
         }))
@@ -1315,13 +1574,8 @@ impl Attached {
             .map(|(i, p)| (i, p.position.distance_squared(camera)))
             .collect();
         order.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for (i, _) in order {
-            self.steam.draw_one(
-                i,
-                camera,
-                (self.steam.puffs[i].position - camera).normalize_or_zero(),
-            );
-        }
+        let order: Vec<usize> = order.into_iter().map(|(i, _)| i).collect();
+        self.steam.draw_ordered(&order, camera);
         gl_use_default_material();
     }
     fn sample(
@@ -1376,18 +1630,38 @@ impl Attached {
                     .remove(&key)
                     .unwrap_or_else(|| birth_pose(at, e.spec.tag.as_deref()));
                 self.births.insert(key, pose);
-                let offset = sampled(e.spec.offset, &mut seed)
+                let mut offset = sampled(e.spec.offset, &mut seed)
                     + pose.rotation * sampled(e.spec.axis_offset, &mut seed);
+                // `inwardsphere R`: born on a sphere of radius R, velocity x pointing at the centre.
+                let mut inward = None;
+                if let Some(radius) = e.spec.inward {
+                    let out = vec3(
+                        random(&mut seed) * 2. - 1.,
+                        random(&mut seed) * 2. - 1.,
+                        random(&mut seed) * 2. - 1.,
+                    )
+                    .normalize_or_zero();
+                    if out != Vec3::ZERO {
+                        offset += out * radius;
+                        inward = Some(Quat::from_rotation_arc(Vec3::X, -out));
+                    }
+                }
                 let random_velocity = sampled(e.spec.velocity, &mut seed);
-                let velocity = if e.spec.tag_velocity {
-                    pose.rotation * random_velocity
+                let velocity = if let Some(frame) = inward {
+                    frame * random_velocity + frame * Vec3::X * e.spec.forward
+                } else if e.spec.tag_velocity {
+                    pose.rotation * random_velocity + pose.rotation * Vec3::X * e.spec.forward
                 } else {
-                    random_velocity
-                } + pose.rotation * Vec3::X * e.spec.forward;
+                    random_velocity + pose.rotation * Vec3::X * e.spec.forward
+                };
                 let accel = sampled(e.spec.accel, &mut seed);
                 self.steam.puffs.push(Puff {
                     constraint_center: pose.translation + offset,
-                    position: pose.translation
+                    position: if e.spec.parent_link {
+                        birth_pose(age, e.spec.tag.as_deref()).translation
+                    } else {
+                        pose.translation
+                    }
                         + offset * scale
                         + (e.spec.min_velocity + velocity * scale) * elapsed
                         + accel * (0.5 * elapsed * elapsed),
@@ -1500,6 +1774,7 @@ mod tests {
                     .map(|_| Emitter {
                         id: 0,
                         pickup: false,
+                essence: false,
                         origin: Vec3::ZERO,
                         rotation: Quat::IDENTITY,
                         local: crate::skeletal::Transform {
@@ -1523,10 +1798,12 @@ mod tests {
                         carry: 0.,
                         enabled: true,
                         animation_enabled: None,
+                scripted: false,
                     })
                     .collect(),
                 puffs: vec![],
                 seed: 1,
+                tick: 0,
                 materials: vec![],
             },
         }
@@ -1715,6 +1992,7 @@ mod tests {
             animations: vec![],
             emitters: vec![Emitter {
                 pickup: false,
+                essence: false,
                 id: 7,
                 origin: Vec3::ZERO,
                 rotation: Quat::IDENTITY,
@@ -1737,9 +2015,11 @@ mod tests {
                 carry: 0.,
                 enabled: true,
                 animation_enabled: None,
+                scripted: false,
             }],
             puffs: vec![],
             seed: 12345,
+            tick: 0,
             materials: vec![],
         };
         let pose = Transform {
@@ -1809,5 +2089,25 @@ mod tests {
         assert!((p[0].alpha - 0.75).abs() < 0.0001);
         assert_eq!(p[0].offset, b.sample(0.45, 123)[0].offset);
         assert!(b.sample(1.21, 123).is_empty());
+    }
+
+    #[test]
+    fn eyestaff_charge_splash_is_one_entry_burst_and_ignores_commented_splash2() {
+        // fx_eyestaff_charge.tik animations block, as shipped.
+        let text = "animations\n{\n\tcharge\ttimer.tan\n\t{\n\t\tclient\n\t\t{\n\t\t\t0 loopsound x.wav .6 384\n\t\t}\n\t}\n\tsplash\ttimer.tan\n\t{\n\t\tclient\n\t\t{\n\t\t\t0 emitteron spiral\n\t\t\tentry originspawn\n\t\t\t(\n\t\t\t\tmodel meta.spr\n\t\t\t\tno_deadtime\n\t\t\t\tcount 200 const 40 300\n\t\t\t\trandvel random 500 crandom 50 crandom 50\n\t\t\t\tlife 1\n\t\t\t\tfade\n\t\t\t)\n\t\t}\n\t}\n//\tsplash2 \ttimer.tan\n//\t{\n//\t\tclient\n//\t\t{\n//\t\t\tenter originspawn\n//\t\t\t(\n//\t\t\t\tmodel meta.spr\n//\t\t\t\tcount 200 const 50 250\n//\t\t\t)\n//\t\t}\n//\t}\n}\n";
+        let specs = burst_specs(text, Some("splash"), 0.05);
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].burst, Some((0., 200)));
+        assert!(burst_specs(text, Some("charge"), 0.05).is_empty());
+    }
+
+    #[test]
+    fn metagas_tag_emitter_parses_for_phantasm_drain() {
+        let text = "TIKI\ninit\n{\n client\n {\n tagemitter tag_gas metagas\n (\n model meta.spr\n spawnrate 75\n velocity 220\n scalemin 4.2\n scalemax 5.0\n scalerate -4\n fade\n life 0.5\n )\n }\n}\n";
+        let specs = parse(text);
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].rate, 75.);
+        assert_eq!(specs[0].forward, 220.);
+        assert_eq!(specs[0].image, "meta");
     }
 }

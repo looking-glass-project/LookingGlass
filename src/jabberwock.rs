@@ -709,6 +709,7 @@ impl LevelController for Encounter {
                 },
                 radius: if s.spiral { 200. } else { 100. },
                 only_models: false,
+                additive: false,
                 flare: false,
             })
             .collect()

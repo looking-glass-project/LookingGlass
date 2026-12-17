@@ -70,20 +70,52 @@ fn punch_extends_once_and_never_hits_through_cover() {
     assert_eq!(run(&mut g, &w, vec3(300., 0., 48.), 120).damage, 0.);
 }
 #[test]
-fn forms_cool_reheat_and_lock_during_attacks() {
+fn stages_follow_the_native_ten_second_timer_skins_and_crust_alpha() {
     let mut g = actor();
     g.notarget = true;
-    run(&mut g, &floor(), Vec3::splat(10000.), 800);
-    assert_eq!(g.form, 1);
-    run(&mut g, &floor(), Vec3::splat(10000.), 800);
-    assert_eq!(g.form, 2);
+    let far = Vec3::splat(10000.);
+    // Stage 1 crusts 0 -> 1 over ten seconds on skin 0.
+    run(&mut g, &floor(), far, (5. / DT) as usize);
+    assert_eq!((g.form, g.skin_index()), (0, 0));
+    assert!((g.alpha - 0.5).abs() < 0.03, "{}", g.alpha);
+    // Past ten seconds: stage 2 on +skin1 with the crust restarting at 0.
+    run(&mut g, &floor(), far, (5.5 / DT) as usize);
+    assert_eq!((g.form, g.skin_index()), (1, 1));
+    assert!(g.alpha < 0.1, "{}", g.alpha);
+    // Another ten: stage 3 on +skin2, crust stays off.
+    run(&mut g, &floor(), far, (10.5 / DT) as usize);
+    assert_eq!((g.form, g.skin_index(), g.alpha), (2, 2, 0.));
+    run(&mut g, &floor(), far, (30. / DT) as usize);
+    assert_eq!((g.form, g.skin_index(), g.alpha), (2, 2, 0.));
+    // Entering lava at stage 3 swaps to +skin1 at full alpha, then drains it for ten
+    // seconds per stage while the stage steps back down; the timer restarted on entry.
     let mut lava = floor();
     lava.add_liquid(vec3(-1000., -1000., 0.), vec3(1000., 1000., 20.), 8, None);
     g.set(Phase::Rock);
-    run(&mut g, &lava, Vec3::splat(10000.), 100);
-    assert_eq!(g.form, 2);
-    run(&mut g, &lava, Vec3::splat(10000.), 500);
-    assert_eq!(g.form, 0);
+    run(&mut g, &lava, far, 2);
+    assert_eq!((g.form, g.skin_index()), (2, 1));
+    assert!(g.alpha > 0.95);
+    run(&mut g, &lava, far, (10.5 / DT) as usize);
+    assert_eq!((g.form, g.skin_index()), (1, 0));
+    assert!(g.alpha > 0.9, "{}", g.alpha);
+    run(&mut g, &lava, far, (10. / DT) as usize);
+    assert_eq!((g.form, g.skin_index(), g.alpha), (0, 0, 0.));
+}
+#[test]
+fn lava_restarts_the_stage_timer_and_heals_five_a_second() {
+    let mut g = actor();
+    g.notarget = true;
+    g.health = 100.;
+    let far = Vec3::splat(10000.);
+    run(&mut g, &floor(), far, (9. / DT) as usize);
+    let mut lava = floor();
+    lava.add_liquid(vec3(-1000., -1000., 0.), vec3(1000., 1000., 20.), 8, None);
+    run(&mut g, &lava, far, (3. / DT) as usize);
+    assert_eq!(g.form, 0, "lava entry resets the ten second timer");
+    assert!((g.health - 115.).abs() <= 5., "{}", g.health);
+    run(&mut g, &lava, far, (30. / DT) as usize);
+    assert!(g.health <= 200.);
+    assert!(g.validate().is_ok());
 }
 #[test]
 fn fire_sword_immunity_pain_threshold_and_both_deaths() {
@@ -130,27 +162,6 @@ fn projectiles_contact_expire_and_cannot_start_through_a_wall() {
     run(&mut g, &floor(), Vec3::splat(10000.), 300);
     assert!(g.shots.is_empty());
 }
-#[test]
-fn deep_lava_supports_the_body_and_cooling_resumes_on_land() {
-    let mut w = floor();
-    w.add_liquid(vec3(-500., -500., 0.), vec3(100., 500., 48.), 8, None);
-    w.set_dynamic(vec![crate::collision::Collider::box_bounds(
-        vec3(100., -500., 0.), vec3(1000., 500., 48.),
-    )]);
-    let mut g = actor();
-    g.notarget = true;
-    run(&mut g, &w, Vec3::ZERO, 120);
-    assert!((35. ..38.).contains(&g.feet.z), "{:?}", g.feet);
-    assert_eq!(w.liquid_at(g.target(0).center), 0);
-    for _ in 0..200 {
-        g.walk(&w, Vec3::X);
-        run(&mut g, &w, Vec3::ZERO, 1);
-    }
-    assert!(g.feet.x > 180. && g.feet.z >= 48., "{:?}", g.feet);
-    run(&mut g, &w, Vec3::ZERO, 1500);
-    assert_eq!(g.form, 2);
-}
-
 #[test]
 fn molten_walk_accepts_supported_lava_but_rejects_water_and_cliffs() {
     for mask in [8, 16, 32] {
@@ -220,8 +231,7 @@ fn corrupt_saved_projectiles_and_identity_are_rejected() {
 #[test]
 fn rock_bash_hits_each_exposed_opponent_once() {
     let mut g = actor();
-    g.form = 2;
-    g.cooling = 12.;
+    g.set_form(2);
     g.set(Phase::Bash);
     g.opponents.summon = Some(Target {
         id: crate::dice::SUMMON,

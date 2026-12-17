@@ -122,7 +122,19 @@ pub struct Plant {
     pain: f32,
     random: u32,
     serial: u32,
+    /// Authored `target` the Digest behavior launches its victim at (350 u/s horizontal).
+    #[serde(default)]
+    pub spit_to: Option<Vec3>,
+    #[serde(default)]
+    swallowed: bool,
 }
+/// fgamex86 SuckEnemy: velocity += dir * (448 - dist) / 384 * strength * dt (state arg 1200).
+const SUCK_STRENGTH: f32 = 1200.;
+/// Digest: victims within 150 are swallowed for health/200 + 1 s (health clamped 50..300,
+/// Alice full health 200 → 2 s), then the spit clip starts and the victim is released 0.25 s
+/// into it (fgamex86 Digest::Evaluate: `_DAT_1015d2c8` = 0.25) for 24 damage.
+const DIGEST_HOLD: f32 = 2.;
+const SPIT_DELAY: f32 = 0.25;
 impl Plant {
     pub fn new(kind: Kind, feet: Vec3, yaw: f32, scale: f32, seed: usize) -> Self {
         Self {
@@ -144,6 +156,8 @@ impl Plant {
             pain: 0.,
             random: seed as u32,
             serial: 0,
+            spit_to: None,
+            swallowed: false,
         }
     }
     pub fn grow_for_check(&mut self) {
@@ -347,6 +361,10 @@ impl Plant {
         );
         let delta = aim - body.center;
         let distance = delta.truncate().length();
+        // Native RANGE n is FUN_10006f90, a 3D distance between entity origins. Mushroom origins sit
+        // well below the floor Alice walks on, so only the close grab/digest checks use it; the
+        // wake and suck gates stay horizontal (a 3D 416 made the suck never start).
+        let range = delta.length();
         let visible = !notarget && delta.length_squared() < 1000_f32.powi(2) && {
             let trace = world.sweep(body.center, aim, Vec3::splat(0.5));
             !trace.start_solid && trace.fraction >= 1.
@@ -381,22 +399,31 @@ impl Plant {
                 }
             }
             Phase::Ready => {
-                if visible && facing && self.cooldown == 0. {
-                    let phase = if self.kind == Kind::Rose {
-                        if distance < 225. {
+                // c_evilmushroom.st READY: grab within 100, a 50% suck roll every think within
+                // 416 (no facing or cooldown gate), spit only when the ready clip has finished.
+                let ready_done = self.time >= duration;
+                let next = if self.kind == Kind::Rose {
+                    if visible && facing && self.cooldown == 0. {
+                        Some(if distance < 225. {
                             Phase::Melee
                         } else if distance < 650. {
                             Phase::Spit
                         } else {
                             Phase::Fan
-                        }
-                    } else if distance < 100. {
-                        Phase::Grab
-                    } else if distance < 416. && self.random() & 1 == 0 {
-                        Phase::Suck
+                        })
                     } else {
-                        Phase::Spit
-                    };
+                        None
+                    }
+                } else if visible && range < 100. {
+                    Some(Phase::Grab)
+                } else if visible && distance < 416. && self.random() & 1 == 0 {
+                    Some(Phase::Suck)
+                } else if visible && ready_done {
+                    Some(Phase::Spit)
+                } else {
+                    None
+                };
+                if let Some(phase) = next {
                     self.set(phase);
                     out.sounds.push(match (self.kind, phase) {
                         (Kind::Rose, Phase::Melee) => {
@@ -458,46 +485,65 @@ impl Plant {
                 }
             }
             Phase::Suck => {
-                if !visible || distance >= 416. || self.time >= 2. {
-                    self.set(Phase::Release);
-                } else if distance < 100. {
+                // c_evilmushroom.st SUCK: no timeout; READY when out of 416, grab within 100.
+                // SuckEnemy: velocity += dir * (448 - L) / 384 * 1200 * dt, in 3D, L being the
+                // distance from the mushroom's origin to the victim's centre.
+                let to = self.feet - aim;
+                let length = to.length();
+                if !visible || length >= 416. && distance >= 416. {
+                    self.set(Phase::Ready);
+                } else if range < 100. {
                     self.set(Phase::Grab);
                 } else {
-                    out.strike(
+                    out.pull(
                         victim,
-                        0.,
-                        -delta.normalize_or_zero() * 1200. * STEP,
-                        DamageKind::Other,
+                        to.normalize_or_zero() * ((448. - length) / 384.) * SUCK_STRENGTH * STEP,
                     );
                 }
             }
             Phase::Grab => {
-                if !visible || distance >= 120. {
-                    self.set(Phase::Release);
-                } else if self.time >= duration {
-                    self.set(Phase::Digest);
-                    out.sounds.push("sound/character/evil_mushroom/digest.wav");
+                // ATTACK_GRAB: on ANIM_DONE, DIGEST if still within 100, else READY.
+                if self.time >= duration {
+                    if visible && range < 100. {
+                        self.set(Phase::Digest);
+                        self.swallowed = true;
+                        out.sounds.push("sound/character/evil_mushroom/digest.wav");
+                    } else {
+                        self.set(Phase::Ready);
+                    }
                 }
             }
             Phase::Digest => {
-                if !visible || distance >= 120. {
-                    self.set(Phase::Release);
+                if !self.swallowed {
+                    self.set(Phase::Ready);
+                } else if self.time < DIGEST_HOLD {
+                    out.swallow(victim, self.feet);
                 } else {
-                    for (i, at) in [0.25, 0.75, 1.25].into_iter().enumerate() {
-                        if self.contacts & (1 << i) == 0 && self.time >= at {
-                            self.contacts |= 1 << i;
-                            out.strike(victim, 5., Vec3::ZERO, DamageKind::Other);
+                    // Digest::Evaluate: the spit clip starts when the hold ends and the victim is
+                    // released a quarter second into it.
+                    self.set(Phase::Release);
+                }
+            }
+            Phase::Release if self.swallowed => {
+                if self.time < SPIT_DELAY {
+                    out.swallow(victim, self.feet);
+                } else {
+                    self.swallowed = false;
+                    // Launch at the authored target (horizontal 350, gravity 800), else upward
+                    // with a random horizontal direction.
+                    let v = match self.spit_to {
+                        Some(to) => {
+                            let flat = (to - self.feet).truncate();
+                            let t = (flat.length() / 350.).max(0.1);
+                            (flat / t).extend((to.z - self.feet.z) / t + 0.5 * 800. * t)
                         }
-                    }
-                    if self.time >= 1.5 {
-                        self.set(Phase::Release);
-                        out.strike(
-                            victim,
-                            0.,
-                            delta.normalize_or_zero() * 200.,
-                            DamageKind::Other,
-                        );
-                    }
+                        None => {
+                            let a = (self.random() % 360) as f32 * std::f32::consts::PI / 180.;
+                            vec3(a.cos() * 350., a.sin() * 350., 500.)
+                        }
+                    };
+                    out.strike(victim, 24., Vec3::ZERO, DamageKind::Other);
+                    out.launch(victim, self.feet + Vec3::Z * 8., v);
                 }
             }
             Phase::Release | Phase::Pain => {

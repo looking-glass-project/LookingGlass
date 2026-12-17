@@ -53,6 +53,7 @@ impl Castle {
             }
         }
         w.set_dynamic(fixed.iter().cloned().chain(self.colliders()).collect());
+        w.set_bodies(self.cast_bodies());
         Ok(())
     }
     fn doors_pair(&mut self, dt: f32, map: &Bsp, players: &[&mut Player]) -> Result<()> {

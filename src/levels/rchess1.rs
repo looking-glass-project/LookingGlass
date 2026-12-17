@@ -349,6 +349,14 @@ impl LevelController for Encounter {
         }
         self.rebuild(map)?;
         w.set_dynamic(fixed.iter().cloned().chain(self.shapes.clone()).collect());
+        w.set_bodies(
+            self.saved
+                .pieces
+                .iter()
+                .filter(|(_, p)| p.active && p.health > 0.)
+                .map(|(id, p)| p.target(BASE + 100 + *id))
+                .collect(),
+        );
         Ok(())
     }
     fn combat(&mut self, c: &mut Combat<'_>) -> Feedback {
@@ -379,6 +387,10 @@ impl LevelController for Encounter {
             p.threatened((c.threatens)(&p.target(BASE + 100 + *id)));
             p.update(c.dt, c.world, c.player.eye(), &self.data, &mut out);
         }
+        crate::chess::Piece::separate(
+            &mut self.saved.pieces.iter_mut().map(|(_, p)| p).collect::<Vec<_>>(),
+            c.world,
+        );
         if self.saved.phase == Phase::Fight {
             self.saved.remainder += f64::from(c.dt.min(0.1));
             while self.saved.remainder + 1e-9 >= 1. / 120. {

@@ -70,7 +70,7 @@ pub struct Drop {
     pub age: f32,
 }
 fn grown() -> f32 {
-    GROW_SECONDS
+    GROW_CLIP_SECONDS
 }
 /// The authored `grow` clip (30 fps, identical for every grade) turns solid at frame 40.
 pub const GROW_SECONDS: f32 = 40. / 30.;
@@ -92,14 +92,19 @@ impl Loot {
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.awarded.len() <= 4096 && self.drops.len() <= 4096,
+            self.awarded.len() <= 4096 && self.drops.len() + self.pending.len() <= 4096,
             "Too many saved drops"
         );
         let mut ids = BTreeSet::new();
-        for d in &self.drops {
+        for (wait, _) in &self.pending {
+            ensure!(*wait > 0. && *wait <= CORPSE_SECONDS, "Invalid saved drop delay");
+        }
+        for d in self.drops.iter().chain(self.pending.iter().map(|(_, d)| d)) {
             ensure!(
                 ids.insert(d.id)
                     && self.awarded.contains(&d.id)
+                    && d.age.is_finite()
+                    && d.age >= 0.
                     && d.origin.is_finite()
                     && d.origin.abs().max_element() <= 100000.
                     && d.remaining > 0.
@@ -113,21 +118,12 @@ impl Loot {
         if !dt.is_finite() || dt <= 0. {
             return;
         }
-        let mut ready = Vec::new();
-        self.pending.retain_mut(|(wait, d)| {
-            *wait -= dt;
-            if *wait <= 0. {
-                ready.push(d.clone());
-            }
-            *wait > 0.
-        });
-        self.drops.extend(ready);
-        self.drops.retain_mut(|d| {
+        let advance = |d: &mut Drop, elapsed: f32| {
             if d.pending {
                 return true;
             }
-            d.age += dt;
-            d.remaining -= dt;
+            d.age += elapsed;
+            d.remaining -= elapsed;
             while d.remaining <= 0. {
                 let Some(next) = d.grade.smaller() else {
                     return false;
@@ -136,6 +132,18 @@ impl Loot {
                 d.remaining += next.duration();
             }
             true
+        };
+        self.drops.retain_mut(|d| advance(d, dt));
+        self.pending.retain_mut(|(wait, d)| {
+            *wait -= dt;
+            if *wait > 0. {
+                return true;
+            }
+            // Only the part of the tick after release advances the grow clip.
+            if advance(d, -*wait) {
+                self.drops.push(d.clone());
+            }
+            false
         });
     }
     pub fn defeated(&mut self, before: &[Source], after: &[Source], world: &World) {
@@ -294,6 +302,28 @@ pub fn check_school_contacts(assets: &mut crate::assets::Assets) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn waiting_essence_validates_and_grows_only_after_release() {
+        let live = Source {
+            id: 9, feet: Vec3::ZERO, grade: Grade::Large, dead: false, corpse_visible: false,
+        };
+        let mut loot = Loot::default();
+        loot.defeated(&[live], &[Source { dead: true, ..live }], &World::fixture(&[]));
+        loot.validate().unwrap();
+        assert!(loot.available().next().is_none());
+        let mut invalid = loot.clone();
+        invalid.pending[0].0 = -1.;
+        assert!(invalid.validate().is_err());
+        let mut duplicate = loot.clone();
+        duplicate.drops.push(duplicate.pending[0].1.clone());
+        assert!(duplicate.validate().is_err());
+        loot.update(CORPSE_SECONDS + 0.5);
+        let drop = loot.available().next().unwrap();
+        assert_eq!(drop.age, 0.5);
+        assert_eq!(drop.remaining, Grade::Large.duration() - 0.5);
+        assert!(loot.pickups("test").is_empty());
+    }
+
+    #[test]
     fn fading_body_reserves_one_reward_without_drawing_collecting_or_decaying_it() {
         let world = World::fixture(&[]);
         let live = Source { id: 7, feet: Vec3::ZERO, grade: Grade::Large,
@@ -339,7 +369,7 @@ mod tests {
         let mut stats = Stats::default();
         // A full player leaves it available; an old live drop needs no migration.
         assert!(tick(&mut stats, "step", 0.1, &before, &after, feet, &world).is_empty());
-        tick(&mut stats, "step", CORPSE_SECONDS, &after, &after, vec3(9000., 0., 0.), &world);
+        tick(&mut stats, "step", CORPSE_SECONDS + GROW_SECONDS, &after, &after, vec3(9000., 0., 0.), &world);
         let origin = stats.loot["step"].drops[0].origin;
         let old_ray = world.sweep(feet + Vec3::Z * 24., origin + Vec3::Z * 24., Vec3::ZERO);
         assert!(
@@ -424,13 +454,14 @@ mod tests {
         .is_empty());
         tick(&mut stats, "school$first", CORPSE_SECONDS, &after, &after, vec3(9000., 0., 0.), &world);
         assert_eq!(stats.loot["school$first"].drops.len(), 1);
+        assert!(stats.loot["school$first"].pickups("school$first").is_empty());
         let mut restored: Stats =
             serde_json::from_str(&serde_json::to_string(&stats).unwrap()).unwrap();
         assert_eq!(
             tick(
                 &mut restored,
                 "school$first",
-                0.1,
+                GROW_SECONDS,
                 &after,
                 &after,
                 vec3(20., 0., 0.1),

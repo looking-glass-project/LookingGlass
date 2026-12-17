@@ -397,6 +397,23 @@ impl Encounter {
     }
 }
 impl LevelController for Encounter {
+    fn visit_essences(&self, local: Option<usize>, emit: &mut dyn FnMut(crate::loot::Grade, Vec3, f32)) {
+        use crate::loot::Grade;
+        if let Some(at) = self.visible_essence(local) {
+            emit(Grade::Medium, at, self.saved.clock);
+        }
+        for (at, age) in self.visible_drops(local) {
+            let grade = if age < 10. {
+                Grade::Large
+            } else if age < 30. {
+                Grade::Medium
+            } else {
+                Grade::Small
+            };
+            emit(grade, at, self.saved.clock);
+        }
+    }
+
     fn id(&self) -> &'static str {
         "hatter2"
     }

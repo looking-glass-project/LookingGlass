@@ -248,6 +248,13 @@ impl Encounter {
     }
 }
 impl LevelController for Encounter {
+    fn visit_essences(&self, local: Option<usize>, emit: &mut dyn FnMut(crate::loot::Grade, Vec3, f32)) {
+        let (at, wait) = self.visible_essence(local);
+        if self.saved.phase == Phase::Fight && wait == 0. {
+            emit(crate::loot::Grade::Medium, at, self.saved.clock);
+        }
+    }
+
     fn id(&self) -> &'static str {
         "rchess1"
     }

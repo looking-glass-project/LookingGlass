@@ -779,6 +779,15 @@ impl Duchess {
             None
         }
     }
+    pub fn visit_essences(&self, local: Option<usize>, emit: &mut dyn FnMut(crate::loot::Grade, Vec3, f32)) {
+        if self.state.stage == Stage::Fighting {
+            for (i, &at) in self.essence_origins.iter().enumerate() {
+                if self.essence_cooldown(local, i) == 0. {
+                    emit(crate::loot::Grade::Medium, at, self.state.clock);
+                }
+            }
+        }
+    }
     pub fn threatened(&mut self, incoming: bool) {
         if incoming
             && self.state.stage == Stage::Fighting
@@ -2069,19 +2078,9 @@ impl Art {
                 fullbright,
             );
         }
-        if d.state.stage == Stage::Fighting {
-            for (i, &pos) in d.essence_origins.iter().enumerate() {
-                if d.essence_cooldown(self.local_player, i) == 0. {
-                    self.essence.draw(
-                        crate::loot::Grade::Medium,
-                        pos,
-                        atmosphere,
-                        camera,
-                        d.state.clock,
-                    );
-                }
-            }
-        }
+        d.visit_essences(self.local_player, &mut |grade, at, clock| {
+            self.essence.draw(grade, at, atmosphere, camera, clock);
+        });
         for s in &d.state.shots {
             if s.pig {
                 self.pig.draw(
@@ -2501,6 +2500,29 @@ mod tests {
     }
     fn floor() -> World {
         World::fixture(&[(vec3(-1000., -1000., -20.), vec3(1000., 1000., 0.))])
+    }
+    #[test]
+    fn arena_essence_meshes_and_lights_follow_the_local_cooldowns() {
+        let mut d = boss();
+        d.essence_origins = [Vec3::X, Vec3::Y, Vec3::Z, Vec3::ZERO];
+        d.state.essence = [0., 1., 0., 1.];
+        d.state.coop = Some(coop::State {
+            essence: [[0., 1., 1., 1.], [1., 0., 1., 1.]],
+            ..Default::default()
+        });
+        let visible = |d: &Duchess, player| {
+            let mut positions = Vec::new();
+            d.visit_essences(player, &mut |grade, at, _| {
+                assert_eq!(grade, crate::loot::Grade::Medium);
+                positions.push(at);
+            });
+            positions
+        };
+        assert_eq!(visible(&d, None), [Vec3::X, Vec3::Z]);
+        assert_eq!(visible(&d, Some(0)), [Vec3::X]);
+        assert_eq!(visible(&d, Some(1)), [Vec3::Y]);
+        d.state.stage = Stage::Dying;
+        assert!(visible(&d, Some(0)).is_empty());
     }
     #[test]
     fn phase_is_temporary_and_pain_cannot_stunlock_every_hit() {

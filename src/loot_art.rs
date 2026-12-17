@@ -19,7 +19,7 @@ pub struct Art {
     /// `grow` clip meshes: a new drop builds itself before settling into `idle`.
     growing: Vec<crate::weapons::Prop>,
     layers: Vec<Vec<Layer>>,
-    effects: Vec<crate::pickup_effects::Effect>,
+    pub(crate) effects: Vec<crate::pickup_effects::Effect>,
     materials: [Rc<Material>; 2],
 }
 pub const GRADES: [Grade; 4] = [Grade::Small, Grade::Medium, Grade::Large, Grade::Super];
@@ -261,6 +261,22 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
     let stats: Stats = serde_json::from_slice(&serde_json::to_vec(&stats)?)?;
     stats.validate_save()?;
     let placed = stats.loot["render"].pickups("placed");
+    let drops = art.essence_lights(&[], &stats, "render", 2.);
+    let lights = art.essence_lights(&placed, &Stats::default(), "placed", 2.);
+    ensure!(drops.len() == 4 && lights.len() == 4, "Missing essence emitters: {lights:?} / {drops:?}");
+    for (i, (light, drop)) in lights.iter().zip(&drops).enumerate() {
+        ensure!(
+            light.position == drop.position && light.position.z > placed[i].origin.z
+                && light.radius == 75. + i as f32 * 25. && light.additive,
+            "Invalid essence light {i}: {light:?} / {drop:?}"
+        );
+    }
+    let mut hidden = stats.clone();
+    for drop in &mut hidden.loot.get_mut("render").unwrap().drops {
+        drop.pending = true;
+        drop.age = 0.;
+    }
+    ensure!(art.essence_lights(&[], &hidden, "render", 2.).is_empty(), "Hidden drop emits light");
     let eye = vec3(0., -220., 48.);
     let camera = Camera3D {
         position: eye,
@@ -332,6 +348,10 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
     collected
         .collected
         .extend(placed.iter().map(|p| p.id.clone()));
+    ensure!(
+        art.essence_lights(&placed, &collected, "placed", 2.).is_empty(),
+        "Collected essence emits light"
+    );
     clear_background(background);
     set_camera(&camera);
     let before = get_screen_data();

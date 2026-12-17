@@ -326,9 +326,9 @@ impl LevelArt for Art {
                 fullbright,
             );
         }
-        if let Some(at) = o.personal_essence(self.local_player) {
-            self.essence.draw(if s.phase == Phase::Queen1 { crate::loot::Grade::Medium } else { crate::loot::Grade::Large }, at.translation, atmosphere, camera, s.clock);
-        }
+        o.visit_essences(self.local_player, &mut |grade, at, clock| {
+            self.essence.draw(grade, at, atmosphere, camera, clock);
+        });
         for p in &s.projectiles {
             if p.end.is_none() {
                 self.prop(

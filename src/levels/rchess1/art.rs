@@ -107,10 +107,9 @@ impl LevelArt for Art {
                 bright,
             );
         }
-        let (essence_at,essence_wait)=o.visible_essence(self.local_player);
-        if o.saved.phase == Phase::Fight && essence_wait == 0. {
-            self.essence.draw(crate::loot::Grade::Medium, essence_at, atm, camera, o.saved.clock);
-        }
+        o.visit_essences(self.local_player, &mut |grade, at, clock| {
+            self.essence.draw(grade, at, atm, camera, clock);
+        });
         for s in &o.saved.boss.shots {
             if s.ended.is_some() {
                 continue;

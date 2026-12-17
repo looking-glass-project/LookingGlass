@@ -233,6 +233,12 @@ impl Forest {
     }
 }
 impl LevelController for Forest {
+    fn visit_essences(&self, local: Option<usize>, emit: &mut dyn FnMut(crate::loot::Grade, Vec3, f32)) {
+        if let Some(at) = self.personal_essence(local) {
+            emit(crate::loot::Grade::Medium, at, self.saved.clock);
+        }
+    }
+
     fn id(&self) -> &'static str {
         if self.saved.returning {
             "wforest-return"

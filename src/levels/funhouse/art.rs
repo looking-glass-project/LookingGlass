@@ -111,9 +111,9 @@ impl LevelArt for Art {
                 }
             }
         }
-        if let Some(at) = o.visible_essence(self.local_player) {
-            self.essence.draw(crate::loot::Grade::Medium, at, atm, camera, o.saved.time);
-        }
+        o.visit_essences(self.local_player, &mut |grade, at, clock| {
+            self.essence.draw(grade, at, atm, camera, clock);
+        });
         if o.saved.fight {
             for b in o.saved.bosses.iter().chain(&o.saved.minis) {
                 let weapon = match (b.family, b.weapon) {

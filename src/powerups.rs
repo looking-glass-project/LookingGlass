@@ -273,24 +273,69 @@ pub struct Art {
     cued: std::collections::BTreeSet<(String, usize)>,
     ready: Vec<macroquad::prelude::Vec3>,
     /// Each grade's authored `dlight` (w_me_*.tik light emitter: 0.25 0.25 0.5, radius 75-150).
-    grade_lights: Vec<Vec<crate::lighting::Light>>,
+    grade_lights: Vec<Vec<(String, Option<String>, bool, crate::lighting::Light)>>,
 }
+
+// The same visit and ownership filters drive meshes, particles and lighting.
+// Dropped items live in personal loot, independently of the map's placements.
+fn essences<'a>(
+    items: &'a [crate::inventory::Pickup],
+    stats: &'a crate::inventory::Stats,
+    visit: &str,
+) -> impl Iterator<Item = (crate::loot::Grade, macroquad::prelude::Vec3, Option<f32>)> + 'a {
+    let placed = items.iter().filter_map(|item| {
+        if !matches!(item.kind, crate::inventory::PickupKind::Essence)
+            || stats.collected.contains(&item.id)
+        {
+            return None;
+        }
+        let grade = crate::loot_art::GRADES.into_iter().find(|g| g.model() == item.model)?;
+        Some((grade, item.origin, None))
+    });
+    let dropped = stats.loot.get(visit).into_iter().flat_map(|loot| loot.available()).map(|d| {
+        (d.grade, d.origin, (d.age < crate::loot::GROW_CLIP_SECONDS).then_some(d.age))
+    });
+    placed.chain(dropped)
+}
+
 impl Art {
-    /// The purplish pool every dropped essence casts, in the gem's centre like placed ones.
-    pub fn drop_lights(&self, stats: &crate::inventory::Stats, visit: &str) -> Vec<crate::lighting::Light> {
-        let Some(loot) = stats.loot.get(visit) else { return Vec::new() };
-        loot.drops
-            .iter()
-            .filter_map(|d| {
-                let i = crate::loot_art::GRADES.iter().position(|g| *g == d.grade)?;
-                Some(self.grade_lights[i].iter().map(move |l| crate::lighting::Light {
-                    position: d.origin + l.position,
-                    ..*l
-                }))
-            })
-            .flatten()
-            .collect()
+    pub fn stage_lights(
+        &self,
+        stage: &crate::interaction::Interactions,
+        local: Option<usize>,
+        lights: &mut Vec<crate::lighting::Light>,
+    ) {
+        let mut emit = |grade, at, clock| {
+            let i = crate::loot_art::GRADES.iter().position(|g| *g == grade).unwrap();
+            self.essence.effects[i].lights(clock, at, &self.grade_lights[i], lights);
+        };
+        if let Some(duchess) = &stage.duchess {
+            duchess.visit_essences(local, &mut emit);
+        }
+        for slot in &stage.levels {
+            slot.ctl.visit_essences(local, &mut emit);
+        }
     }
+
+    pub fn essence_lights(
+        &self,
+        items: &[crate::inventory::Pickup],
+        stats: &crate::inventory::Stats,
+        visit: &str,
+        clock: f32,
+    ) -> Vec<crate::lighting::Light> {
+        let mut lights = Vec::new();
+        for (grade, origin, growing) in essences(items, stats, visit) {
+            let i = crate::loot_art::GRADES.iter().position(|g| *g == grade).unwrap();
+            let (effect, age) = match growing {
+                Some(age) => (&self.grow[i], age),
+                None => (&self.essence.effects[i], clock),
+            };
+            effect.lights(age, origin, &self.grade_lights[i], &mut lights);
+        }
+        lights
+    }
+
     pub fn load(assets: &mut crate::assets::Assets) -> Result<Self> {
         let specs = crate::texture::read_materials(assets)?;
         let mut props = Vec::new();
@@ -330,8 +375,8 @@ impl Art {
             ready: Vec::new(),
             grade_lights: crate::loot_art::GRADES
                 .iter()
-                .map(|g| crate::particles::declared_lights(assets, g.model()).unwrap_or_default())
-                .collect(),
+                .map(|g| crate::particles::attached_lights(assets, g.model()))
+                .collect::<Result<_>>()?,
         })
     }
     pub fn collected(&mut self, item: &crate::inventory::Pickup, clock: f32) {
@@ -362,7 +407,6 @@ impl Art {
         let pre_items = crate::frame_profile::span("pre_pitems");
         self.material.atmosphere(atmosphere, camera);
         self.material.bind();
-        let mut essences = Vec::new();
         for item in items {
             if stats.collected.contains(&item.id)
                 || camera.distance_squared(item.origin) > 2500. * 2500.
@@ -387,15 +431,7 @@ impl Art {
                     };
                     &mut self.resources[i]
                 }
-                crate::inventory::PickupKind::Essence => {
-                    if let Some(grade) = crate::loot_art::GRADES
-                        .iter()
-                        .find(|g| g.model() == item.model)
-                    {
-                        essences.push((*grade, item.origin, None));
-                    }
-                    continue;
-                }
+                crate::inventory::PickupKind::Essence => continue,
                 crate::inventory::PickupKind::Weapon(_) => continue,
             };
             let hop = self.bob.as_ref().map_or(Vec3::ZERO, |d| {
@@ -422,11 +458,7 @@ impl Art {
         }
         drop(pre_items);
         let pre_essence = crate::frame_profile::span("pre_pessence");
-        if let Some(loot) = stats.loot.get(visit) {
-            essences.extend(loot.available().map(|d| {
-                (d.grade, d.origin, (d.age < crate::loot::GROW_CLIP_SECONDS).then_some(d.age))
-            }));
-        }
+        let mut essences: Vec<_> = essences(items, stats, visit).collect();
         // Placed and dropped translucent items share both the material passes
         // and ordering, including when they overlap in the same view.
         essences.sort_by(|a, b| {
@@ -447,7 +479,7 @@ impl Art {
         drop(pre_essence);
         let _pre_rest = crate::frame_profile::span("pre_prest");
         if let Some(loot) = stats.loot.get(visit) {
-            for d in &loot.drops {
+            for d in loot.available() {
                 let Some(i) = crate::loot_art::GRADES.iter().position(|g| *g == d.grade) else {
                     continue;
                 };
@@ -456,7 +488,7 @@ impl Art {
                 // The clip's own emitters (go_up from frame 40, light) run while it grows.
                 if !culled && d.age < self.grow[i].duration() {
                     crate::render::depth_read_only(|| {
-                        self.grow[i].draw(d.age, d.origin, 0.4, camera, atmosphere)
+                        self.grow[i].draw(d.age, d.origin, 0., camera, atmosphere)
                     });
                 }
                 // mtespu.wav plays at frame 40, once, when the drop turns solid.

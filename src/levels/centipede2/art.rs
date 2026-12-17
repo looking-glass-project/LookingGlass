@@ -148,9 +148,9 @@ impl LevelArt for Art {
                 cat.draw("sit_idle1", o.saved.time, true, pose, 1., bright);
             }
         }
-        if let Some(position) = o.personal_essence(self.local_player) {
-            self.essence.draw(crate::loot::Grade::Medium, position, atm, camera, o.saved.clock);
-        }
+        o.visit_essences(self.local_player, &mut |grade, at, clock| {
+            self.essence.draw(grade, at, atm, camera, clock);
+        });
         if let Some(acid) = &mut self.acid {
             for s in b.shots.iter().filter(|s| s.ended.is_none()) {
                 acid.draw_frame(

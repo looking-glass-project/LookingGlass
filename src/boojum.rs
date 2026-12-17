@@ -303,6 +303,11 @@ impl Boojum {
     pub fn rotation(&self) -> Quat {
         Quat::from_rotation_z(self.yaw) * Quat::from_rotation_y(self.pitch.to_radians())
     }
+    /// A scripted ambush already has a target. Attack transitions still require sight.
+    pub fn ambush(&mut self) {
+        self.active = true;
+        self.engaged = true;
+    }
     pub fn hit_attack(&mut self, hit: combat::Hit) -> Option<&'static str> {
         if self.health > 0. && hit.damage.is_finite() && hit.damage > 0. && self.active {
             self.recoil.hit(hit.knockback, 200.);
@@ -842,6 +847,19 @@ mod tests {
         }
         assert_eq!(b.shots, 0);
         assert_eq!(b.health, 0.);
+    }
+    #[test]
+    fn scripted_ambush_pursues_from_cover_without_firing_through_it() {
+        let world = World::fixture(&[(vec3(150., -1000., -1000.), vec3(160., 1000., 1000.))]);
+        let mut b = Boojum::new(Vec3::ZERO, 0.);
+        b.ambush();
+        let mut advanced = false;
+        for _ in 0..360 {
+            b.advance(1. / 120., &world, vec3(240., 0., 50.), timing());
+            advanced |= b.feet.x > 20.;
+        }
+        assert!(advanced);
+        assert_eq!((b.attacks, b.shots), (0, 0));
     }
     #[test]
     fn notarget_stops_pursuit_turning_and_unreleased_screams_then_resumes() {

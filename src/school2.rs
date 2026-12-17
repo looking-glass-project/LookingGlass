@@ -489,8 +489,10 @@ impl School2 {
         if changed {
             println!("School quest: {:?}", self.quest.stage);
             if self.quest.stage == Stage::Battle {
+                // The gym beams hide two spawns from the Gnome's balcony.
+                // Send the whole wave after Alice as soon as the scene ends.
                 for b in &mut self.boojums[..3] {
-                    b.active = true;
+                    b.ambush();
                 }
             }
             if self.quest.stage == Stage::Jumbogrow {

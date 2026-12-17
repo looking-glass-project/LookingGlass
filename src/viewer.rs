@@ -693,8 +693,12 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         hud.announce("Larva encounter / WASD move, mouse attack / Home retry");
     }
     if options.shelf_preview {
-        // The exact formerly stalled contact from the real-data drop regression.
-        pos = vec3(220., 3300., 413.13885) + Vec3::Z * EYE_HEIGHT;
+        // Stage the preview on the west shelf after it tips toward the balcony.
+        let start = vec3(-360., 3300., 540.);
+        let end = start - Vec3::Z * 200.;
+        let hit = scene.world.body_trace(start, end);
+        anyhow::ensure!(!hit.start_solid && hit.fraction < 1., "West shelf unavailable");
+        pos = start.lerp(end, hit.fraction) + Vec3::Z * EYE_HEIGHT;
         yaw = std::f32::consts::FRAC_PI_4 * 3.;
     }
     let spawn = Player::spawn(&scene.world, pos);

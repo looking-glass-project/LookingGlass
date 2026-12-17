@@ -1420,7 +1420,8 @@ pub fn check_footing(assets: &mut Assets) -> Result<()> {
     for fps in [30, 60, 144] {
         let mut cases = 0;
         for y in (3220..=3380).step_by(20) {
-            for x in (-120..=560).step_by(20) {
+            // Include the outward slopes as well as the original central drop cases.
+            for x in (-440..=880).step_by(20) {
                 let start = vec3(x as f32, y as f32, 540.);
                 if !world.body_clear(start) {
                     continue;
@@ -1441,6 +1442,13 @@ pub fn check_footing(assets: &mut Assets) -> Result<()> {
                     "Shelf drop never grounded from {start:?} at {fps} Hz: {:?}",
                     p.feet
                 );
+                if y == 3300 && (x == -360 || x == 800) {
+                    anyhow::ensure!(
+                        p.feet.z > 380. && p.ground_normal.z < 0.8,
+                        "Missed the tipped shelf from {start:?} at {fps} Hz: {:?}",
+                        p.feet
+                    );
+                }
                 let mut farthest = 0_f32;
                 for d in 0..8 {
                     let mut walker = p.clone();
@@ -1492,7 +1500,7 @@ pub fn check_footing(assets: &mut Assets) -> Result<()> {
                 );
             }
         }
-        anyhow::ensure!(cases == 315, "Shelf test coverage changed: {cases}");
+        anyhow::ensure!(cases == 603, "Shelf test coverage changed: {cases}");
         println!("PASS {fps} Hz: {cases} shelf landings, eight walking directions and a jump from each; no blocked or embedded bodies");
     }
     for name in ["bookshelf1", "bookshelf2"] {

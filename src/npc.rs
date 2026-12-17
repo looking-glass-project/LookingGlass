@@ -1464,6 +1464,11 @@ impl Model {
     fn load_colored(assets: &mut Assets, name: &str, extra: &[String],
         specs: &BTreeMap<String, texture::MaterialSpec>, red: bool) -> Result<Self> {
         let data = Data::load(assets, name, extra)?;
+        // Residents and scripted encounters share this graphics path. Loading
+        // their attack timings for a simulation must never allocate textures.
+        if name == "c_boojum" {
+            crate::boojum::Fx::install(assets, specs)?;
+        }
         let mut meshes = Vec::new();
         let mut material_layers = Vec::new();
         let mut textures: BTreeMap<String, Texture2D> = BTreeMap::new();
@@ -2109,12 +2114,20 @@ impl Npcs {
                 "Resident ownership changed"
             );
             let resident = if let Some(b) = &b.resident {
-                b.matches(
-                    self.resident_initial[index]
-                        .as_ref()
-                        .context("Missing resident seed")?,
-                )?;
-                Some(b.clone())
+                let seed = self.resident_initial[index].as_ref().context("Missing resident seed")?;
+                let mut restored = b.clone();
+                if let (resident::Body::Plant(saved), resident::Body::Plant(original)) =
+                    (&mut restored.body, &seed.body)
+                {
+                    // Old saves placed plants at the editor origin. Only migrate
+                    // that exact position. Re-resolve links from this mount.
+                    if saved.feet == a.spawn.origin {
+                        saved.feet = original.feet;
+                    }
+                    saved.spit_to = original.spit_to;
+                }
+                restored.matches(seed)?;
+                Some(restored)
             } else {
                 self.resident_initial[index].clone().map(|mut p| {
                     match &mut p.body {
@@ -2415,6 +2428,10 @@ impl Npcs {
             }
         }
         let mut residents = BTreeMap::new();
+        // Static support is fixed for the visit and shared by the live cast,
+        // its save identity and the co-op replica. Never rewrite Spawn.
+        let plant_world = (!preview && spawns.iter().any(|s| s.model == "c_evilmushroom"))
+            .then(|| World::from_bsp(map)).transpose()?;
         let graph = assets
             .read(&format!("maps/{name}.pth"))
             .ok()
@@ -2430,6 +2447,9 @@ impl Npcs {
                     if let Some(mut p) = resident::Resident::new(spawn, map, name)? {
                         if let resident::Body::Magma(g) = &mut p.body {
                             g.graph = graph.clone();
+                        }
+                        if let (Some(world), resident::Body::Plant(plant)) = (&plant_world, &mut p.body) {
+                            plant.settle(world);
                         }
                         residents.insert(id, p);
                     }
@@ -2580,12 +2600,7 @@ impl Npcs {
             } else {
                 None
             },
-            snark_props: {
-                if actors.iter().any(|a| a.spawn.model == "c_boojum") {
-                    crate::boojum::Fx::install(assets, &specs)?;
-                }
-                snark_art::Projectiles::load(assets, &actors, &specs)?
-            },
+            snark_props: snark_art::Projectiles::load(assets, &actors, &specs)?,
             card_props: card_art::Projectiles::load(assets, &actors, &specs)?,
             clock_art: BTreeMap::new(),
             clock_prop: if actors.iter().any(|a| a.clock.is_some()) {

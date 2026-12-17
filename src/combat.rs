@@ -960,7 +960,9 @@ impl Guard {
                         self.lead = 1;
                         self.time = 0.;
                     }
-                    let melee = distance < 100. * self.scale + reach.x
+                    // Close the gap before winding up. The extended strike can still
+                    // reach a player who backs away during the animation.
+                    let melee = visible && distance < 64. * self.scale + reach.x
                         && delta.z.abs() < 55. * self.scale + reach.z;
                     // WALK_ATTACK/CHARGE_ATTACK: shoot now and then while hunting.
                     self.roll += dt;

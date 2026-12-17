@@ -119,8 +119,6 @@ impl Timing {
     pub fn load(assets: &mut Assets) -> Result<Self> {
         let d = Definition::load(assets, "models/c_boojum.tik")?;
         let skeleton = Skeleton::parse(&assets.read(&format!("{}/{}", d.path, d.model))?)?;
-        let specs = crate::texture::read_materials(assets)?;
-        Fx::install(assets, &specs)?;
         let mut read = |n: &str| {
             Animation::parse(
                 &assets.read(&format!("{}/{}", d.path, d.animations[n]))?,
@@ -193,7 +191,9 @@ pub struct Boojum {
     flight: Flight,
     #[serde(skip)]
     cones: Vec<Cone>,
-    #[serde(skip)]
+    // Cone events consume the same random stream as flight. Replaying them
+    // on load would change subsequent steering and attack decisions.
+    #[serde(default)]
     next_fx: usize,
     next_shot: usize,
     accumulator: f64,
@@ -215,6 +215,7 @@ impl Boojum {
             (0.0..=1000.).contains(&self.health)
                 && self.time >= 0.
                 && self.next_shot <= 6
+                && self.next_fx <= FX_FRAMES.len()
                 && self.accumulator.abs() < 0.01
                 && self.waves.len() <= 256
                 && self.feet.is_finite()
@@ -485,7 +486,7 @@ impl Boojum {
                     }
                     if self.time >= timing.attack {
                         self.state(State::Fly);
-                        self.set_mode(Mode::EndAttack);
+                        self.set_mode(if self.engaged { Mode::EndAttack } else { Mode::Idle });
                     }
                 }
                 State::Fly => {
@@ -506,14 +507,16 @@ impl Boojum {
                             }
                         }
                         Mode::Approach => {
-                            if sees && distance < 300. && !(distance < 150.) && self.rand() < 0.5 {
+                            if sees && distance < 300. && (distance < 150. || self.rand() < 0.5) {
                                 self.set_mode(Mode::StartAttack);
                             } else if anim_done && !self.engaged {
                                 self.set_mode(Mode::Idle);
                             }
                         }
                         Mode::StartAttack => {
-                            if distance < 200. {
+                            if !sees {
+                                self.set_mode(Mode::Approach);
+                            } else if distance < 200. {
                                 self.start_scream(out);
                             }
                         }
@@ -581,6 +584,11 @@ impl Boojum {
                     } else {
                         self.feet + self.rotation() * local
                     };
+                    self.next_shot += 1;
+                    let path = world.sweep(center, muzzle, Vec3::splat(5.));
+                    if path.start_solid || path.fraction < 1. {
+                        continue;
+                    }
                     self.waves.push(Wave {
                         position: muzzle,
                         direction: (enemy - muzzle).normalize_or_zero(),
@@ -589,7 +597,6 @@ impl Boojum {
                         damage: if big { 7. } else { 2. },
                         seeker: if big { 2. } else { 0. },
                     });
-                    self.next_shot += 1;
                     self.shots += 1;
                 }
             }
@@ -885,6 +892,26 @@ mod tests {
             assert!(r.0.distance(results[0].0) < 0.01);
             assert_eq!(r.1, results[0].1);
         }
+    }
+    #[test]
+    fn restoring_mid_scream_preserves_flight_and_attack_decisions() {
+        let world = World::fixture(&[]);
+        let eye = vec3(180., 0., 50.);
+        let mut b = Boojum::new(Vec3::ZERO, 0.);
+        b.active = true;
+        b.state(State::Scream);
+        for _ in 0..124 {
+            b.advance(1. / 120., &world, eye, timing());
+        }
+        assert!((1..7).contains(&b.next_fx));
+        let mut restored: Boojum = serde_json::from_value(serde_json::to_value(&b).unwrap()).unwrap();
+        for _ in 0..240 {
+            b.advance(1. / 120., &world, eye, timing());
+            restored.advance(1. / 120., &world, eye, timing());
+        }
+        assert_eq!(b.rng, restored.rng);
+        assert_eq!(b.feet, restored.feet);
+        assert_eq!(b.shots, restored.shots);
     }
     #[test]
     fn walls_stop_screams_and_flight_while_a_moving_player_can_dodge() {

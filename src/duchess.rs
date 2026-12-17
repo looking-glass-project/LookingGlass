@@ -791,12 +791,14 @@ impl Duchess {
     pub fn threatened(&mut self, incoming: bool) {
         if incoming
             && self.state.stage == Stage::Fighting
+            && self.state.dodge_wait <= 0.
             && matches!(
                 self.state.action,
                 Action::Chase | Action::Walk | Action::Pepper | Action::Pig
             )
         {
             self.action(Action::Phase);
+            self.state.dodge_wait = 5.;
             self.state.dodges += 1;
             // Native Phase: the farthest available flag-4 path node from the Duchess.
             let from = self.state.feet;
@@ -2537,6 +2539,8 @@ mod tests {
             d.step(&floor(), &mut p, &mut f);
         }
         assert!(d.target().is_some());
+        d.threatened(true);
+        assert_eq!(d.state.dodges, 1, "A second projectile must leave a window to hit");
         d.hit(20.);
         assert_ne!(d.state.action, Action::Pain);
         d.hit(35.);

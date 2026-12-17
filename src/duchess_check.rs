@@ -73,7 +73,16 @@ pub(crate) fn drive(assets: &mut crate::assets::Assets, r: &mut crate::route::Ro
         .normalize_or_zero();
         // The expanded kitchen has low furniture and uneven floor pieces.
         // Step over an obstruction instead of circling motionless into it.
-        let jump = t % 120 == 119 && r.player.feet.distance(last_feet) < 16.;
+        // Jump over an incoming pig if its path crosses Alice's hull in
+        // the next third of a second. A direct hit plus splash can end the run.
+        let dodge = d.state.shots.iter().any(|s| {
+            s.pig && crate::combat::segment_box(
+                s.position, s.position + s.velocity / 3.,
+                r.player.feet + crate::collision::PLAYER_CENTER,
+                crate::collision::PLAYER_HALF + Vec3::splat(8.),
+            ).is_some()
+        });
+        let jump = dodge || (t % 120 == 119 && r.player.feet.distance(last_feet) < 16.);
         if t % 120 == 119 {
             last_feet = r.player.feet;
         }

@@ -1358,12 +1358,17 @@ fn melee_reaches(d: &Demon, world: &World, data: &Data, t: &Target) -> bool {
         (pose.translation, pose.rotation * Vec3::X, 0.)
     };
     let length = (axis * reach + Vec3::Z * lift).length();
-    let aim = (t.center - Vec3::Z * t.half.z - start).normalize_or_zero();
+    // Aim within the victim's hull. Targeting the bottom of a tall hull can
+    // drive the entire swing into the floor before it reaches the victim.
+    let aim = (t.center - start).normalize_or_zero();
     let end = start + aim * length;
     let hit = world.sweep(start, end, Vec3::ZERO);
+    let sight = world.sweep(start, t.center, Vec3::ZERO);
+    if sight.start_solid || sight.fraction < 1. {
+        return false;
+    }
     let end = start.lerp(end, hit.fraction.clamp(0., 1.));
-    let mut half = t.half + vec3(width, width, height);
-    half.z = t.half.z + height;
+    let half = t.half + vec3(width, width, height);
     combat::segment_box(start, end, t.center, half).is_some()
 }
 fn spawn(world: &World, at: Vec3, _kind: usize) -> Option<Vec3> {
@@ -1415,10 +1420,24 @@ fn move_demon(d: &mut Demon, world: &World, target: Vec3, speed: f32) -> bool {
         let next = if d.kind == 0 {
             let end = center + direction * lookahead;
             let trace = world.sweep(center, end, half);
-            if trace.start_solid || trace.fraction < 1. {
+            if trace.start_solid {
                 continue;
             }
-            before + direction * speed * STEP
+            // A hovering demon aims down toward shorter enemies. Slide along
+            // the floor instead of rejecting every steering angle at once.
+            let travel = if trace.fraction >= 1. {
+                direction
+            } else if trace.normal.z >= 0.65 && direction.dot(trace.normal) < 0. {
+                let tangent = (direction - trace.normal * direction.dot(trace.normal)).normalize_or_zero();
+                let clear = world.sweep(center, center + tangent * lookahead, half);
+                if clear.start_solid || clear.fraction < 1. {
+                    continue;
+                }
+                tangent
+            } else {
+                continue;
+            };
+            before + travel * speed * STEP
         } else {
             let probe = combat::walk_body(world, before, direction * lookahead, half);
             if probe.distance_squared(before) < 1. {

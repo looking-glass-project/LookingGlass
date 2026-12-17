@@ -107,17 +107,20 @@ impl Resident {
                     spawn.scale,
                     spawn.resident_spawn.unwrap_or(0),
                 );
-                let named = |n: &str| map.entities.iter().find(|e| e.get("targetname").is_some_and(|t| t == n));
-                plant.spit_to = (!spawn.name.is_empty())
-                    .then(|| named(&spawn.name))
-                    .flatten()
-                    .and_then(|e| e.get("target"))
-                    .and_then(|t| named(t))
-                    .and_then(|e| e.get("origin"))
-                    .and_then(|o| {
-                        let v: Vec<f32> = o.split_whitespace().filter_map(|x| x.parse().ok()).collect();
-                        (v.len() == 3).then(|| Vec3::new(v[0], v[1], v[2]))
+                // Placed mushrooms usually have a target but no targetname of
+                // their own. Match the original (unsettled) BSP spawn first.
+                if plant.kind == crate::plants::Kind::Mushroom {
+                    let source = map.entities.iter().find(|e| {
+                        e.get("model").and_then(|m| model_name(&m.to_ascii_lowercase())).as_ref() == Some(&spawn.model)
+                            && e.get("origin").and_then(|o| vector(o)) == Some(spawn.origin)
                     });
+                    plant.spit_to = source
+                        .and_then(|e| e.get("target"))
+                        .filter(|t| !t.is_empty())
+                        .and_then(|t| map.entities.iter().find(|e| e.get("targetname") == Some(t)))
+                        .and_then(|e| e.get("origin"))
+                        .and_then(|o| vector(o));
+                }
                 Body::Plant(plant)
             }
             model if crate::cards::Kind::from_model(model).is_some() => {

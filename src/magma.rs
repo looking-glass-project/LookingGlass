@@ -764,7 +764,7 @@ impl Magma {
                         melee_hit(
                             world,
                             &targets,
-                            self.feet,
+                            self.origin(),
                             direction,
                             range,
                             width,
@@ -806,7 +806,7 @@ impl Magma {
                 let frame = 10. * data.frame(MODEL, self.clip());
                 if self.cues == 0 && self.time >= frame {
                     self.cues = 1;
-                    let position = self.feet
+                    let position = self.origin()
                         + Quat::from_rotation_z(self.yaw)
                             * data.tag(self.clip(), frame, "tag_mouth").translation
                             * self.scale;
@@ -904,15 +904,21 @@ fn melee_hit(
     height: f32,
 ) -> Option<usize> {
     let mut end = start + direction * reach + Vec3::Z * 50.;
-    let wall = world.sweep(start, end, Vec3::splat(0.1));
-    if !wall.start_solid && wall.fraction < 1. {
+    // The punch starts at the rig origin, often less than 0.1 above the floor.
+    let wall = world.sweep(start, end, Vec3::ZERO);
+    if wall.start_solid {
+        return None;
+    }
+    if wall.fraction < 1. {
         end = start.lerp(end, wall.fraction);
     }
     targets
         .iter()
         .filter_map(|t| {
-            combat::segment_box(start, end, t.center, t.half + vec3(width, width, height))
-                .map(|f| (t.id, f))
+            let f = combat::segment_box(start, end, t.center, t.half + vec3(width, width, height))?;
+            // The inflated contact box can extend through a thin wall.
+            let sight = world.sweep(start, t.center, Vec3::ZERO);
+            (!sight.start_solid && sight.fraction >= 1.).then_some((t.id, f))
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(id, _)| id)

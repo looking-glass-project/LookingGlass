@@ -143,6 +143,7 @@ fn fire_sword_immunity_pain_threshold_and_both_deaths() {
 #[test]
 fn projectiles_contact_expire_and_cannot_start_through_a_wall() {
     let mut g = actor();
+    g.accuracy = 1.; // Exercise a direct hit independently of random aim scatter.
     g.set(Phase::Spit);
     let f = run(&mut g, &floor(), vec3(350., 0., 48.), 120);
     assert_eq!(f.damage, 25.);

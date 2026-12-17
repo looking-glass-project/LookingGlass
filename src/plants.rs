@@ -160,6 +160,28 @@ impl Plant {
             swallowed: false,
         }
     }
+    pub fn settle(&mut self, world: &World) {
+        if self.kind != Kind::Mushroom {
+            return;
+        }
+        // The cap overhangs the stem. A full attack box rests on adjacent
+        // rocks and leaves the stem in mid-air, especially on sloped floors.
+        let base = vec3(6., 6., 8.) * self.scale;
+        let center = Vec3::Z * base.z;
+        // Several centipede1 origins are buried up to 17 units in the bank.
+        // Only lift an embedded stem. Never skip a clear gap to a higher floor.
+        for lift in [0., 8., 16.] {
+            let start = self.feet + Vec3::Z * lift;
+            if let Some(at) = world.actor_footing(start, center, base, 128.) {
+                self.feet = at;
+                break;
+            }
+            if !world.sweep(start + center, start + center, base).start_solid {
+                break;
+            }
+        }
+    }
+
     pub fn grow_for_check(&mut self) {
         self.growth = 0.7;
     }
@@ -237,6 +259,9 @@ impl Plant {
     }
     pub fn set(&mut self, phase: Phase) {
         self.phase = phase;
+        if !matches!(phase, Phase::Digest | Phase::Release) {
+            self.swallowed = false;
+        }
         self.time = 0.;
         self.contacts = 0;
     }
@@ -361,9 +386,7 @@ impl Plant {
         );
         let delta = aim - body.center;
         let distance = delta.truncate().length();
-        // Native RANGE n is FUN_10006f90, a 3D distance between entity origins. Mushroom origins sit
-        // well below the floor Alice walks on, so only the close grab/digest checks use it; the
-        // wake and suck gates stay horizontal (a 3D 416 made the suck never start).
+        // Use the body centre for the mushroom's three-dimensional attack range.
         let range = delta.length();
         let visible = !notarget && delta.length_squared() < 1000_f32.powi(2) && {
             let trace = world.sweep(body.center, aim, Vec3::splat(0.5));
@@ -383,7 +406,7 @@ impl Plant {
                 if visible
                     && match self.kind {
                         Kind::Rose => (100. ..768.).contains(&distance),
-                        Kind::Mushroom => distance < 256.,
+                        Kind::Mushroom => range < 256.,
                     }
                 {
                     self.set(if self.kind == Kind::Rose {
@@ -399,8 +422,8 @@ impl Plant {
                 }
             }
             Phase::Ready => {
-                // c_evilmushroom.st READY: grab within 100, a 50% suck roll every think within
-                // 416 (no facing or cooldown gate), spit only when the ready clip has finished.
+                // Roll once per ready clip. Rolling on all 120 simulation ticks
+                // makes a spit virtually impossible inside suction range.
                 let ready_done = self.time >= duration;
                 let next = if self.kind == Kind::Rose {
                     if visible && facing && self.cooldown == 0. {
@@ -416,7 +439,7 @@ impl Plant {
                     }
                 } else if visible && range < 100. {
                     Some(Phase::Grab)
-                } else if visible && distance < 416. && self.random() & 1 == 0 {
+                } else if visible && ready_done && range < 416. && self.random() >> 31 == 0 {
                     Some(Phase::Suck)
                 } else if visible && ready_done {
                     Some(Phase::Spit)
@@ -490,14 +513,16 @@ impl Plant {
                 // distance from the mushroom's origin to the victim's centre.
                 let to = self.feet - aim;
                 let length = to.length();
-                if !visible || length >= 416. && distance >= 416. {
+                // Never apply a negative pull to a target high overhead. The
+                // same 3-D gate must be used when entering and leaving suction.
+                if !visible || range >= 416. {
                     self.set(Phase::Ready);
                 } else if range < 100. {
                     self.set(Phase::Grab);
                 } else {
                     out.pull(
                         victim,
-                        to.normalize_or_zero() * ((448. - length) / 384.) * SUCK_STRENGTH * STEP,
+                        to.normalize_or_zero() * ((448. - length).max(0.) / 384.) * SUCK_STRENGTH * STEP,
                     );
                 }
             }
@@ -516,12 +541,11 @@ impl Plant {
             Phase::Digest => {
                 if !self.swallowed {
                     self.set(Phase::Ready);
-                } else if self.time < DIGEST_HOLD {
-                    out.swallow(victim, self.feet);
                 } else {
-                    // Digest::Evaluate: the spit clip starts when the hold ends and the victim is
-                    // released a quarter second into it.
-                    self.set(Phase::Release);
+                    out.swallow(victim, self.feet);
+                    if self.time >= DIGEST_HOLD {
+                        self.set(Phase::Release);
+                    }
                 }
             }
             Phase::Release if self.swallowed => {
@@ -531,11 +555,12 @@ impl Plant {
                     self.swallowed = false;
                     // Launch at the authored target (horizontal 350, gravity 800), else upward
                     // with a random horizontal direction.
+                    let launch = self.feet + Vec3::Z * 8.;
                     let v = match self.spit_to {
                         Some(to) => {
                             let flat = (to - self.feet).truncate();
                             let t = (flat.length() / 350.).max(0.1);
-                            (flat / t).extend((to.z - self.feet.z) / t + 0.5 * 800. * t)
+                            (flat / t).extend((to.z - launch.z) / t + 0.5 * crate::movement::GRAVITY * t)
                         }
                         None => {
                             let a = (self.random() % 360) as f32 * std::f32::consts::PI / 180.;
@@ -543,7 +568,7 @@ impl Plant {
                         }
                     };
                     out.strike(victim, 24., Vec3::ZERO, DamageKind::Other);
-                    out.launch(victim, self.feet + Vec3::Z * 8., v);
+                    out.launch(victim, launch, v);
                 }
             }
             Phase::Release | Phase::Pain => {
@@ -558,6 +583,7 @@ impl Plant {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.feet.is_finite()
+                && self.spit_to.is_none_or(|p| p.is_finite() && p.abs().max_element() <= 100_000.)
                 && self.yaw.is_finite()
                 && (0.01..=10.).contains(&self.scale)
                 && (0. ..=self.kind.health()).contains(&self.health)

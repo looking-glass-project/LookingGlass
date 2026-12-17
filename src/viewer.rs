@@ -662,13 +662,10 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
             .school
             .as_mut()
             .context("School staging unavailable")?;
-        for event in [
-            "Theatre_Cinematic",
-            "Skool1_OG_MoveShelf",
-            "shelf_cinematic",
-        ] {
-            school.event(event);
-        }
+        // Trigger the movers directly. The preview does not run the theatre
+        // and library dialogues that ordinarily start the shelf cutscene.
+        school.event("push_bookshelf1");
+        school.event("push_bookshelf2");
         for _ in 0..1250 {
             interactions.advance_school(
                 crate::movement::FIXED_DT,

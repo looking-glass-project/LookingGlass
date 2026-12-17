@@ -116,7 +116,7 @@ fn run(r: &mut Route, secret: bool) -> Result<()> {
         vec3(884., 4056., 64.),
         vec3(0., 4096., 64.),
         vec3(0., 3500., 64.),
-        vec3(-40., 3300., 64.),
+        vec3(0., 3300., 64.),
     ] {
         r.walk(goal, false)?;
         r.clear(700.)?;

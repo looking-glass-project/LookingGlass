@@ -239,6 +239,8 @@ pub fn drive(r: &mut Route) -> Result<()> {
         vec3(-2780., -2560., 512.),
     ] {
         r.walk(goal, false)?;
+        // Fight the first Boojum before the next wave arrives as the lollipop grows.
+        r.clear(1000.)?;
     }
     r.navigate(vec3(-3010., -2550., 488.))?;
     r.wait(7.)?;
@@ -280,6 +282,7 @@ pub fn drive(r: &mut Route) -> Result<()> {
         vec3(-1120., -2540., 512.),
     ] {
         r.walk(goal, false)?;
+        r.clear(1000.)?;
     }
     portal(r, vec3(-1112., -2280., 512.))?;
     for goal in [

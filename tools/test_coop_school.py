@@ -311,8 +311,23 @@ class SchoolPair(PandemoniumPair):
                 for r in self.reports.values())
         def traverse(role,role_goals):
             for goal,navigate in role_goals:
-                self.set(role,goal,navigate,jump=goal == jump_to,
-                         speed_limit=speed_limit if not navigate else None)
+                if goal == jump_to:
+                    # Settle both bodies before takeoff. Only repeat the jump
+                    # if the host never registered it from this client.
+                    self.wait(.4)
+                    index = 0 if role == 'host' else 1
+                    jumps = self.bodies()[index]['player']['jumps']
+                    def jumped():
+                        return self.bodies()[index]['player']['jumps'] > jumps
+                    for _ in range(3):
+                        tick = self.reports['host']['frame']['tick']
+                        self.set(role,goal,jump=True)
+                        self.until(lambda: jumped() or self.reports['host']['frame']['tick'] >= tick + 120)
+                        if jumped():
+                            break
+                    assert jumped(), f'{role}: no jump onto the library shelf'
+                else:
+                    self.set(role,goal,navigate,speed_limit=speed_limit if not navigate else None)
                 final_pickup = role == self.first and role_goals is goals and goal == goals[-1][0]
                 self.until(lambda:self.reached(role) or (final_pickup and completed_reunion()))
                 if final_pickup and completed_reunion():

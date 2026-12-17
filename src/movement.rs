@@ -7,12 +7,10 @@ use macroquad::prelude::{Quat, Vec2, Vec3};
 
 pub const EYE_HEIGHT: f32 = 48.;
 pub const FIXED_DT: f32 = 1. / 120.;
-// Native pm.speed (fgamex86.dll FUN_100bac50) is the gait clip's root travel
-// per second (Player+0x480, set in FUN_100aa020) times 1.25 on the ground, and
-// double that with the tea flag. Walk clip 51.7/s * 1.25; run measured at 219.
-// Strides are paced by actual travel, so feet follow these speeds.
-pub const WALK_SPEED: f32 = 64.6;
-pub const RUN_SPEED: f32 = 219.;
+// The desktop campaign and co-op routes rely on these travel distances.
+// Animation pacing follows actual displacement, including strafing and ice.
+pub const WALK_SPEED: f32 = 104.;
+pub const RUN_SPEED: f32 = 320.;
 /// Native run speeds measured in game: forward 219, backward 203, strafe 223.
 const BACK_RATIO: f32 = 203. / 219.;
 const STRAFE_RATIO: f32 = 223. / 219.;
@@ -36,37 +34,20 @@ fn direction_ratio(wish: Vec2, view: Vec2, run: bool) -> f32 {
     }
 }
 pub(crate) const STEP_HEIGHT: f32 = 18.;
-/// Native step height (double 0x1015bdf0 = 31.0 in FUN_10048090 and PmoveSingle's final step-down).
-/// Only the downward follow uses it; step-up keeps the port's 18 that the route tests rely on.
-const STEP_DOWN: f32 = 31.;
-/// Native step-up height (the same 31.0 at double 0x1015bdf0: FUN_10048090 raises the body by it).
-const STEP_UP: f32 = 31.;
-const GROUND_PROBE: f32 = 0.25;
+/// Sliding changes which slopes can hold Alice still. The angle at which a
+/// face blocks forward travel stays the same, so a push can carry her uphill.
+pub(crate) const MIN_RAMP_Z: f32 = 0.7;
+const STEP_DOWN: f32 = STEP_HEIGHT + 2.;
+const GROUND_PROBE: f32 = 2.;
 pub const GRAVITY: f32 = 800.;
 // Local Player jump event: half gravity in the ordinary, unpowered state.
 // Horizontal acceleration and animation timing remain provisional.
 const JUMP_SPEED: f32 = GRAVITY * 0.5;
-// Native PM_GroundTrace minimum walk normal (fgamex86 FUN_1004a5e0: float at 0x101639c8 = 0.7;
-// 0x101639cc = 0.98 on the slick/slide surface the Sanctum tunnel uses).
-const DEFAULT_GROUND_Z: f32 = 0.7;
-static MIN_GROUND_Z: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(DEFAULT_GROUND_Z.to_bits());
-/// Steepest walkable floor, as a normal's Z. A scripted slide (Centipede's Sanctum
-/// tunnel) makes the 49 degree slope unwalkable so Alice slides under gravity.
-pub fn set_min_ground_z(z: f32) {
-    MIN_GROUND_Z.store(z.to_bits(), std::sync::atomic::Ordering::Relaxed);
-}
-pub fn reset_min_ground_z() {
-    set_min_ground_z(DEFAULT_GROUND_Z);
-}
-fn ground_z() -> f32 {
-    f32::from_bits(MIN_GROUND_Z.load(std::sync::atomic::Ordering::Relaxed))
-}
 /// Native steep-floor rule (FUN_1004a5e0): a floor under the walkable normal is still stood on
 /// when a 1-unit downward nudge cannot slide (wedged in a crease between faces); if the nudge
 /// slides off (leftover speed over 0.1 units per tick) it is a free slope and not walkable.
 fn walkable(world: &World, at: Vec3, normal: Vec3) -> bool {
-    if normal.z >= ground_z() {
+    if normal.z >= world.ground_z() {
         return true;
     }
     if normal.z <= 0. {
@@ -405,7 +386,7 @@ impl Player {
                 player.grounded = !player.swimming
                     && !support.start_solid
                     && support.fraction < 1.
-                    && support.normal.z >= ground_z();
+                    && support.normal.z >= world.ground_z();
                 if player.grounded {
                     player.ground_normal = support.normal;
                 }
@@ -471,7 +452,7 @@ impl Player {
             return;
         }
         let previous_ground = self.grounded;
-        // Native PM_GroundTrace probes 0.25 units down (fgamex86 double at 0x1015d2c8).
+        // Bridge small changes in floor height at ramp seams without taking a full step in air.
         let ground = crate::collision::prefer_floor(|| world.body_trace(self.feet, self.feet - Vec3::Z * GROUND_PROBE));
         self.grounded = !ground.start_solid
             && ground.fraction < 1.
@@ -519,7 +500,7 @@ impl Player {
             let bank = world.body_trace(next, next - Vec3::Z * 2.);
             let supported = !bank.start_solid
                 && bank.fraction < 1.
-                && bank.normal.z >= ground_z()
+                && bank.normal.z >= world.ground_z()
                 && Immersion::sample(world, next).level < 3;
             // Float at chest depth. Space at an edge attempts the checked climb above;
             // holding it in open water must not repeatedly launch Alice into the air.
@@ -543,7 +524,7 @@ impl Player {
                 // can occupy the lowered endpoint even though the original slide was clear.
                 let hit = world.body_trace(self.feet, capped);
                 // Preserve the uncapped slide when it climbed a walkable bank.
-                if hit.fraction >= 1. || hit.normal.z < ground_z() {
+                if hit.fraction >= 1. || hit.normal.z < world.ground_z() {
                     next = self.feet.lerp(capped, hit.fraction);
                     velocity.z = velocity.z.min(0.);
                 }
@@ -593,21 +574,10 @@ impl Player {
                         horizontal += wish_dir * ((if on_ice { 2. } else { 10. }) * wish_speed * FIXED_DT).min(add);
                     }
                 }
-            } else if self.grounded {
-                horizontal += (target - horizontal).clamp_length_max(1800. * FIXED_DT);
             } else {
-                // Native PM_AirMove (fgamex86 FUN_10048a40): the Quake accelerate (FUN_10048530)
-                // with acceleration 2.0 (float at 0x10163858). It only adds speed along the wish
-                // direction up to the wish speed, so existing momentum (a slope launch, a jump
-                // arc) is kept and cannot be steered or braked as on the ground.
-                let wish_speed = target.length();
-                if wish_speed > 0. {
-                    let wish_dir = target / wish_speed;
-                    let add = wish_speed - horizontal.dot(wish_dir);
-                    if add > 0. {
-                        horizontal += wish_dir * (2. * wish_speed * FIXED_DT).min(add);
-                    }
-                }
+                // Allow braking in flight, including short landings after a running jump.
+                let acceleration = if self.grounded { 1800. } else { 420. };
+                horizontal += (target - horizontal).clamp_length_max(acceleration * FIXED_DT);
             }
         }
         self.velocity.x = horizontal.x;
@@ -637,25 +607,23 @@ impl Player {
         let start = self.feet;
         let velocity = self.velocity;
         let (mut next, mut next_velocity, bumped) = slide_bumped(world, start, velocity, FIXED_DT, was_ground, was_ground.then_some(self.ground_normal));
-        // Native PM_StepSlideMove (fgamex86 FUN_10048090): when the slide bumped, retry from 31
-        // units higher with the original velocity and take that result unless it lands on a
-        // steep floor; there is no "did it get further" comparison. The retry only runs when the
-        // slide ended falling or there is walkable floor within 31 units below the start.
-        if was_ground && bumped {
-            let below = world.body_trace(start, start - Vec3::Z * STEP_UP);
-            let raised = start + Vec3::Z * STEP_UP;
-            if (next_velocity.z <= 0. || (below.fraction < 1. && below.normal.z >= 0.7))
-                && !world.body_trace(raised, raised).start_solid
-            {
+        // Sweep the whole step, including the ascent under a low ceiling. Keep
+        // the original slide if the raised move loses support or makes no progress.
+        if was_ground && bumped && horizontal.length_squared() > 0.1 {
+            let up = world.body_trace(start, start + Vec3::Z * STEP_HEIGHT);
+            if !up.start_solid && !up.all_solid && up.fraction > 0. {
+                let height = STEP_HEIGHT * up.fraction;
+                let raised = start + Vec3::Z * height;
                 let (step, step_velocity, _) = slide_bumped(world, raised, velocity, FIXED_DT, true, Some(self.ground_normal));
-                let down = world.body_trace(step, step - Vec3::Z * STEP_UP);
-                if !down.start_solid && down.fraction < 1. && down.normal.z < ground_z() {
-                    // Stepped onto a steep face: keep the first slide, never lower than the start.
-                    next.z = next.z.max(start.z);
-                    next_velocity -= down.normal * next_velocity.dot(down.normal) * 1.001;
-                } else {
-                    next = step - Vec3::Z * STEP_UP * down.fraction;
-                    next_velocity = step_velocity;
+                let down = world.body_trace(step, step - Vec3::Z * (height + 2.));
+                if !down.start_solid && down.fraction < 1. && down.normal.z >= MIN_RAMP_Z {
+                    let step = step - Vec3::Z * (height + 2.) * down.fraction;
+                    if (step - start).truncate().length_squared()
+                        > (next - start).truncate().length_squared() + 0.0001
+                    {
+                        next = step;
+                        next_velocity = step_velocity;
+                    }
                 }
             }
         }
@@ -714,7 +682,7 @@ impl Player {
     /// Move a grounded body by an idle gesture's root step (Alice's frame deltas, horizontal).
     /// The step follows the ground plane and the body settles back onto walkable floor below it,
     /// as a walking pmove does. A bare horizontal step left the feet floating over a downhill
-    /// floor by more than the 0.25 ground probe (an idle frame delta is about 1.5 units), so the
+    /// floor by more than the ground probe, so the
     /// next tick saw air and the gesture was cut. Returns the displacement applied.
     pub fn gesture_step(&mut self, world: &World, step: Vec3) -> Vec3 {
         let start = self.feet;
@@ -784,7 +752,7 @@ impl Player {
         let forward = wish.normalize().extend(0.) * 42.;
         // There must be an actual low obstacle in front, not open water or a distant wall.
         let wall = world.body_trace(self.feet, self.feet + forward);
-        if wall.start_solid || wall.fraction >= 1. || wall.normal.z > ground_z() {
+        if wall.start_solid || wall.fraction >= 1. || wall.normal.z > world.ground_z() {
             return false;
         }
         // Water puts the collider's feet deeper than the old waist-high float.
@@ -800,7 +768,7 @@ impl Player {
             return false;
         }
         let down = world.body_trace(raised + forward, self.feet + forward);
-        if down.start_solid || down.fraction >= 1. || down.normal.z < ground_z() {
+        if down.start_solid || down.fraction >= 1. || down.normal.z < world.ground_z() {
             return false;
         }
         let end = (raised + forward).lerp(self.feet + forward, down.fraction);
@@ -864,7 +832,7 @@ pub fn debug_row() -> String {
     DEBUG.with(|d| d.borrow().clone())
 }
 fn record_debug(world: &World, p: &Player) {
-    // The same probe the ground check uses (0.25 down, floor preferred), and why it did or did
+    // The same probe the ground check uses (floor preferred), and why it did or did
     // not ground: start-solid, hit fraction, normal and the walkable/kickoff calls.
     let probe = crate::collision::prefer_floor(|| world.body_trace(p.feet, p.feet - Vec3::Z * GROUND_PROBE));
     let wide = world.body_trace(p.feet, p.feet - Vec3::Z * 64.);
@@ -932,7 +900,7 @@ fn native_slide(world: &World, mut position: Vec3, mut velocity: Vec3, dt: f32, 
         bumped = true;
         remaining *= 1. - hit.fraction;
         let mut n = hit.normal;
-        if n.z > 0. && n.z < ground_z() {
+        if n.z > 0. && n.z < MIN_RAMP_Z {
             let flat = Vec3::new(n.x, n.y, 0.).normalize_or_zero();
             if flat != Vec3::ZERO {
                 n = flat;
@@ -1001,7 +969,7 @@ fn slide_bumped(world: &World, mut position: Vec3, mut velocity: Vec3, dt: f32, 
         // Native PM_SlideMove (FUN_10047950): while walking, a plane under the walkable normal
         // acts as a vertical wall (z zeroed and renormalised), so Alice is not carried up a
         // steep face and cannot ride its edge.
-        if walking && hit.normal.z > 0. && hit.normal.z < ground_z() {
+        if walking && hit.normal.z > 0. && hit.normal.z < MIN_RAMP_Z {
             let flat = Vec3::new(hit.normal.x, hit.normal.y, 0.).normalize_or_zero();
             if flat != Vec3::ZERO {
                 hit.normal = flat;
@@ -1011,7 +979,7 @@ fn slide_bumped(world: &World, mut position: Vec3, mut velocity: Vec3, dt: f32, 
             normals.push(hit.normal);
         }
         let tangent_stall = hit.fraction <= 0.000001
-            && hit.normal.z < ground_z()
+            && hit.normal.z < world.ground_z()
             && velocity.dot(hit.normal).abs() < 0.01;
         velocity = constrain(velocity, &normals);
         // A tangent slide at large map coordinates can round back onto the
@@ -1198,7 +1166,7 @@ mod tests {
     #[test]
     fn brisk_walking_speed_and_running_are_stable() {
         let world = floor();
-        for (run, fraction, expected) in [(false, 1., 64.6), (false, 0.125, 8.075), (true, 1., 219.)]
+        for (run, fraction, expected) in [(false, 1., 104.), (false, 0.125, 13.), (true, 1., 320.)]
         {
             let mut p = Player::new(Vec3::Z * 0.04);
             let input = Controls {
@@ -1221,7 +1189,11 @@ mod tests {
     #[test]
     fn lock_strafe_speeds_follow_native_forward_back_and_strafe() {
         let world = floor();
-        for (wish, expected) in [(Vec2::X, 219.), (-Vec2::X, 203.), (Vec2::Y, 223.)] {
+        for (wish, expected) in [
+            (Vec2::X, RUN_SPEED),
+            (-Vec2::X, RUN_SPEED * 203. / 219.),
+            (Vec2::Y, RUN_SPEED * 223. / 219.),
+        ] {
             let mut p = Player::new(Vec3::Z * 0.04);
             let input = Controls { wish, view: Vec2::X, run: true, ..Default::default() };
             for _ in 0..240 {
@@ -1233,7 +1205,11 @@ mod tests {
     #[test]
     fn walking_backward_follows_the_native_walk_back_clip_rate() {
         let world = floor();
-        for (wish, expected) in [(Vec2::X, 64.6), (-Vec2::X, 64.6 * 43.4 / 51.7), (Vec2::Y, 64.6)] {
+        for (wish, expected) in [
+            (Vec2::X, WALK_SPEED),
+            (-Vec2::X, WALK_SPEED * 43.4 / 51.7),
+            (Vec2::Y, WALK_SPEED),
+        ] {
             let mut p = Player::new(Vec3::Z * 0.04);
             let input = Controls { wish, view: Vec2::X, run: false, ..Default::default() };
             for _ in 0..240 {
@@ -1360,7 +1336,6 @@ mod tests {
                 (vec3(50., -100., 0.), vec3(500., 100., height)),
             ]);
             let mut p = Player::new(vec3(0., 0., 0.1));
-            // Walk far enough to exercise the same step geometry at 52 units/s.
             for _ in 0..480 {
                 p.tick(
                     &world,
@@ -1441,6 +1416,33 @@ mod tests {
         );
         clock.advance(0.008, &world, &mut p, Controls::default());
         assert_eq!(p.jumps, 1);
+    }
+    #[test]
+    fn tunnel_push_can_carry_alice_onto_the_uphill_exit_ramp() {
+        let mut world = World::ramp_fixture();
+        world.scripted_slide = true;
+        // A flat pad drives Alice into a rising face. The face is too steep
+        // to stand on during the slide but can still redirect her momentum.
+        let (end, velocity, bumped) = native_slide(
+            &world, vec3(0., 0., 8.), Vec3::X * 1000., FIXED_DT, Some(Vec3::Z),
+        );
+        assert!(bumped && end.x > 5. && end.z > 10.);
+        assert!(velocity.x > 0. && velocity.z > 0.);
+        assert!(world.body_clear(end));
+    }
+    #[test]
+    fn scripted_slide_does_not_change_another_world_or_stop_on_a_free_slope() {
+        let ramp = World::ramp_fixture();
+        let mut tunnel = ramp.clone();
+        tunnel.scripted_slide = true;
+        let mut sliding = Player::new(vec3(0., 0., 8.));
+        let mut walking = sliding.clone();
+        for _ in 0..30 {
+            sliding.tick(&tunnel, Controls::default());
+            walking.tick(&ramp, Controls::default());
+        }
+        assert!(walking.grounded && walking.feet.x.abs() < 0.01);
+        assert!(!sliding.grounded && sliding.feet.x < -1.);
     }
     #[test]
     fn follows_slope_up_and_down_and_can_jump_while_climbing() {

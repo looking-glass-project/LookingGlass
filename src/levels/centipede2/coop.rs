@@ -43,6 +43,7 @@ impl Centipede {
         players: &mut [CoopPlayer<'_>; 2]) -> Result<()> {
         self.prepare_pair(players);
         if !dt.is_finite() || dt <= 0. || !self.alive || self.scripted() { return Ok(()); }
+        world.scripted_slide = self.saved.phase == Phase::Slide;
         let dt = dt.min(0.1);
         self.saved.clock = (self.saved.clock + dt).min(86400.);
         self.saved.time = (self.saved.time + dt).min(3600.);
@@ -57,6 +58,7 @@ impl Centipede {
                 p.stats.minimum_sanity = 0.;
                 if self.saved.phase == Phase::Slide {
                     self.saved.phase = Phase::Fight;
+                    world.scripted_slide = false;
                     self.saved.time = 0.;
                     self.saved.checkpoint = true;
                 }

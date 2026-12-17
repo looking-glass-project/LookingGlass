@@ -16,32 +16,30 @@ impl Centipede {
     pub fn slide_start(&self) -> f32 {
         self.shove_start() + self.data.rigs["c_armyant"].duration("attack_2_start")
     }
-    /// ant_trigger1 enables at the shove; the original's stand-in Alice then slides down the
-    /// tunnel under the level's own push volumes until the script warps her to the handoff.
-    /// Scripted walkers in the original stand on whatever is under them (the lighter planks,
-    /// then the dirt); the lerped poses carry only the authored node height.
-    fn snap_walkers(&mut self, w: &World) {
+    // Rebuild offsets from the current pose, including after a skip or restore.
+    // Never project the airborne slide onto the terrain.
+    pub(super) fn snap_walkers(&mut self, w: &World) {
+        self.snap.clear();
         let floor = |at: Vec3| {
-            let t = w.sweep(at + Vec3::Z * 40., at - Vec3::Z * 80., Vec3::new(6., 6., 1.));
-            (!t.start_solid && t.fraction < 1.).then(|| (at.z + 40. - 120. * t.fraction - 1.) - at.z)
+            let half = vec3(6., 6., 8.);
+            w.actor_footing(at, Vec3::Z * half.z, half, 80.)
+                .map(|feet| feet.z - at.z)
         };
-        let mut snap = std::collections::BTreeMap::new();
-        if self.saved.time < self.slide_start() {
+        if self.scripted() && (self.saved.phase != Phase::Intro || self.saved.time < self.slide_start()) {
             if let Some((_, _, _, p, _)) = self.alice_performance_raw() {
                 if let Some(dz) = floor(p.translation) {
-                    snap.insert("alice".to_string(), dz.clamp(-24., 24.));
+                    self.snap.insert("alice".into(), dz);
                 }
             }
         }
         for (name, base) in &self.data.ants {
             let (.., p) = self.ant_performance_raw(name, *base);
             if let Some(dz) = floor(p.translation) {
-                snap.insert(name.clone(), dz.clamp(-24., 24.));
+                self.snap.insert(name.clone(), dz);
             }
         }
-        self.snap = snap;
     }
-    fn step_fake(&mut self, w: &World) {
+    pub(super) fn step_fake(&mut self, w: &World) {
         let elapsed = self.saved.time - self.slide_start();
         if elapsed < 0. {
             self.fake = None;
@@ -59,25 +57,21 @@ impl Centipede {
             *t += crate::movement::FIXED_DT;
         }
     }
-    pub fn finish_intro(&mut self, w: &World, p: &mut Player) -> Result<()> {
+    pub fn finish_intro(&mut self, w: &mut World, p: &mut Player) -> Result<()> {
         crate::cinematic::land_player(p, w, self.data.points["alice_slide_pos1"])?;
         self.phase(Phase::Slide);
+        w.scripted_slide = true;
+        self.snap_walkers(w);
         Ok(())
     }
     pub fn advance_scene(&mut self, map: &Bsp, w: &mut World, p: &mut Player) -> Result<()> {
         // The tunnel slope is unwalkable in the original: Alice slides down it with
         // gravity alone, no input needed.
-        if self.saved.phase == Phase::Slide
-            || self.saved.phase == Phase::Intro && self.saved.time >= self.slide_start()
-        {
-            crate::movement::set_min_ground_z(0.98);
-        } else {
-            crate::movement::reset_min_ground_z();
-        }
+        w.scripted_slide = self.saved.phase == Phase::Slide
+            || self.saved.phase == Phase::Intro && self.saved.time >= self.slide_start();
         match self.saved.phase {
             Phase::Intro => {
                 self.step_fake(w);
-                self.snap_walkers(w);
                 if self.saved.time >= self.slide_start() + 3.5 {
                     self.finish_intro(w, p)?;
                 }
@@ -110,6 +104,9 @@ impl Centipede {
                 }
             }
             _ => {}
+        }
+        if self.scripted() {
+            self.snap_walkers(w);
         }
         Ok(())
     }

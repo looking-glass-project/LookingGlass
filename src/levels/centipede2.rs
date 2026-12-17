@@ -110,7 +110,8 @@ impl Centipede {
     fn load(a: &mut Assets, map: &Bsp) -> Result<Self> {
         let data = data::Data::load(a, map)?;
         let mut pose = data.points["centipede_actor1"];
-        pose.translation = World::from_bsp(map)?
+        let world = World::from_bsp(map)?;
+        pose.translation = world
             .actor_footing(
                 pose.translation,
                 vec3(0., 0., 226.),
@@ -141,6 +142,7 @@ impl Centipede {
             snap: Default::default(),
         };
         o.rebuild(map)?;
+        o.snap_walkers(&world);
         Ok(o)
     }
     fn phase(&mut self, p: Phase) {
@@ -463,7 +465,18 @@ impl LevelController for Centipede {
     }
     fn restore(&mut self, v: &serde_json::Value, map: &Bsp) -> Result<()> {
         self.saved = state::load(v, state::Visit { returning: false })?;
-        self.rebuild(map)
+        self.fake = None;
+        self.rebuild(map)?;
+        self.snap.clear();
+        if self.scripted() {
+            let mut world = World::from_bsp(map)?;
+            world.scripted_slide = self.saved.phase == Phase::Intro && self.saved.time >= self.slide_start();
+            if world.scripted_slide {
+                self.step_fake(&world);
+            }
+            self.snap_walkers(&world);
+        }
+        Ok(())
     }
     fn upgrade(&self) -> Upgrade {
         Upgrade {
@@ -560,9 +573,3 @@ pub static REGISTRATION: super::Registration = super::Registration {
     save_cases: &[],
     visibility: &[],
 };
-
-impl Drop for Centipede {
-    fn drop(&mut self) {
-        crate::movement::reset_min_ground_z();
-    }
-}

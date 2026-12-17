@@ -48,8 +48,11 @@ impl Follow {
                 .clamp(pivot.z - 12., pivot.z + 12.)
         };
         let mut target = vec3(pivot.x, pivot.y, self.height);
-        let anchor_hit = world.camera_sweep(pivot, target, HALF);
-        target = pivot.lerp(
+        // The high pivot can itself be inside a ceiling or above an overhang.
+        // Start inside the player's clear hull and keep the torso in sight.
+        let chest = feet + Vec3::Z * 36.;
+        let anchor_hit = world.camera_sweep(chest, target, HALF);
+        target = chest.lerp(
             target,
             if anchor_hit.start_solid {
                 0.
@@ -59,7 +62,9 @@ impl Follow {
         );
         let offset = -direction.normalize_or_zero() * distance.clamp(0., 1024.);
         let (eye, _, visible) = self.resolve(world, target, offset, dt, fresh, f32::INFINITY);
-        (eye, eye + direction, visible)
+        let sight = world.camera_sweep(chest, eye, HALF);
+        let eye = chest.lerp(eye, sight.fraction);
+        (eye, eye + direction, visible && self.arm * sight.fraction > 30.)
     }
 
     /// Preserve the rail camera's framing, but keep its arm out of tunnel walls.
@@ -252,6 +257,15 @@ mod tests {
         assert!(!world.camera_sweep(eye, eye, HALF * 0.99).start_solid);
         let sight = world.camera_sweep(target, eye, HALF * 0.99);
         assert!(!sight.start_solid && sight.fraction > 0.999);
+    }
+
+    #[test]
+    fn a_low_ceiling_cannot_put_the_pivot_inside_a_brush() {
+        let world = World::fixture(&[(vec3(-200., -60., 68.), vec3(100., 60., 100.))]);
+        let mut camera = Follow::default();
+        let (eye, _, visible) = camera.update(&world, Vec3::ZERO, Vec3::X, 132., 1. / 60.);
+        safe(&world, eye, Vec3::Z * 36.);
+        assert!(visible && eye.z < 68. && eye.x < -120.);
     }
 
     #[test]

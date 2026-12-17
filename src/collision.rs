@@ -8,8 +8,6 @@ use macroquad::prelude::vec3;
 use macroquad::prelude::{Quat, Vec3};
 
 pub const SKIN: f32 = 0.03125;
-/// Native box-vs-brush clip epsilon (alice.exe FUN_00414650: double 0x005171e0 = 0.125).
-const CLIP_EPSILON: f32 = 0.125;
 pub const PLAYER_HALF: Vec3 = Vec3::new(15., 15., 28.);
 /// Shader surface flag SURF_SLICK (Q3 `surfaceFlags & 2`), carried in the BSP shader record.
 const SURF_SLICK: i32 = 0x2;
@@ -59,7 +57,7 @@ impl SweepBounds {
         for axis in 0..3 {
             if delta[axis] != 0. { inverse[axis] = 1. / delta[axis]; }
         }
-        let padding = half + Vec3::splat(CLIP_EPSILON);
+        let padding = half + Vec3::splat(SKIN);
         Self { bounds: Bounds { min: start.min(end) - padding, max: start.max(end) + padding }, start, inverse, padding }
     }
     fn overlaps(&self, bounds: Bounds) -> bool {
@@ -481,6 +479,8 @@ pub struct World {
     slick: Vec<Hull>,
     /// Cleared on maps without ice physics, so stray flags never change Alice's footing.
     slick_enabled: bool,
+    /// The Sanctum tunnel slide belongs to this simulation only.
+    pub(crate) scripted_slide: bool,
     /// Brushes with a SURF_SKY (0x4) side: the native entity sun test asks whether the ray toward
     /// the sun first ends on a sky surface (alice.exe FUN_004a37a0).
     sky: Vec<Hull>,
@@ -496,6 +496,10 @@ pub struct World {
 }
 
 impl World {
+    pub(crate) fn ground_z(&self) -> f32 {
+        if self.scripted_slide { 0.98 } else { crate::movement::MIN_RAMP_Z }
+    }
+
     pub fn from_bsp(map: &Bsp) -> Result<Self> {
         Self::from_bsp_mask(map, PLAYER_MASK)
     }
@@ -617,6 +621,7 @@ impl World {
             bodies: Vec::new(),
             slick,
             slick_enabled: true,
+            scripted_slide: false,
             sky,
             camera_obstacles: Vec::new(),
             liquids,
@@ -926,6 +931,7 @@ impl World {
             bodies: Vec::new(),
             slick: Vec::new(),
             slick_enabled: true,
+            scripted_slide: false,
             sky: Vec::new(),
             camera_obstacles: Vec::new(),
             liquids: Vec::new(),
@@ -984,13 +990,13 @@ fn clip_hull(hull: &Hull, start: Vec3, end: Vec3, half: Vec3, result: &mut Trace
             continue;
         }
         if a > b {
-            let fraction = (a - CLIP_EPSILON) / (a - b);
+            let fraction = (a - SKIN) / (a - b);
             if fraction > enter {
                 enter = fraction;
                 normal = p.normal;
             }
         } else if b > a {
-            leave = leave.min((a + CLIP_EPSILON) / (a - b));
+            leave = leave.min((a + SKIN) / (a - b));
         }
         if enter > leave {
             return;

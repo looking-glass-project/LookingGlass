@@ -46,8 +46,8 @@ impl Duchess {
     }
     pub fn coop_respawned(&mut self, player: usize) {
         if self.state.coop.as_ref().is_some_and(|c| c.grab == Some(player)) {
-            self.action(Action::Chase);
-            self.state.wait = 0.8;
+            self.action(Action::Walk);
+            self.state.anim_done = false;
         }
     }
 
@@ -81,15 +81,15 @@ impl Duchess {
                 eye: b.player.eye(), alive: b.stats.alive(), hidden: b.stats.ignores_alice(),
             });
             if self.state.coop.as_ref().unwrap().grab.is_some_and(|i| !targets[i].alive) {
-                self.action(Action::Chase);
-                self.state.wait = 0.8;
+                self.action(Action::Walk);
+                self.state.anim_done = false;
             }
             self.state.opponents.players = Some(targets);
             self.state.opponents.summon = None;
             self.state.opponents.selected_player = self.state.coop.as_ref().unwrap().target;
             let chosen = self.state.coop.as_ref().unwrap().grab.or_else(|| {
                 let (_, _, id) = self.state.opponents.aim(world, self.state.feet + Vec3::Z*64.,
-                    targets[0].eye, false, self.state.action != Action::Chase);
+                    targets[0].eye, false, !self.state.action.moving());
                 combat::player_slot(id)
             }).unwrap_or(0);
             self.state.notarget = false;

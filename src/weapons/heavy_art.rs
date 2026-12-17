@@ -57,12 +57,16 @@ impl BeamRig {
             core,
         })
     }
-    fn draw(&mut self, outer: &mut Prop, source: Transform, end: Vec3, time: f32, camera: Vec3) {
-        let length = source.translation.distance(end);
+    /// `reach` scales length and width: fgamex86 0x10070f70 sets Bone01 to trace fraction *
+    /// 2000 / 200, times a further 1.5 for the Eye Staff primary beam (the part past the
+    /// impact point is hidden by the world).
+    fn draw(&mut self, outer: &mut Prop, source: Transform, end: Vec3, time: f32, reach: f32) {
+        let length = source.translation.distance(end) * reach;
         if length < 0.01 {
             return;
         }
-        let rotation = Quat::from_rotation_arc(Vec3::Z, (end - source.translation) / length);
+        let rotation =
+            Quat::from_rotation_arc(Vec3::Z, (end - source.translation).normalize_or_zero());
         // Two orbiting blue beams and the purple core are visible in the
         // original setup. Root scaling stretches the body; the distal
         // controller cancels that scale so the end cap keeps its size.
@@ -99,9 +103,13 @@ impl BeamRig {
                 .fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), p| {
                     (low.min(p.z), high.max(p.z))
                 });
-            let phase = time * 6. + lane as f32 * 3.1;
+            // fgamex86 0x10070f70: piece i < 2 is attached with offset
+            // (sin a * 5, 0, cos a * 5), a = i * 3.1 + level.time * 6. cgamex86 0x3001f360
+            // adds that offset to the attached origin in world axes, so the whole piece
+            // shifts rigidly in the world X/Z plane (Z up).
+            let angle = lane as f32 * 3.1 + time * 6.;
             let orbit = if lane < 2 {
-                vec3(phase.sin(), phase.cos(), 0.) * 5.
+                vec3(angle.sin(), 0., angle.cos()) * 5.
             } else {
                 Vec3::ZERO
             };
@@ -126,40 +134,17 @@ impl BeamRig {
             {
                 for (v, p) in mesh.vertices.iter_mut().zip(points) {
                     let along = ((p.z - low) / (high - low).max(0.001)).clamp(0., 1.);
-                    let p = vec3(p.x, p.y, along * length)
-                        + orbit * (std::f32::consts::PI * along).sin();
-                    v.position = source.translation + rotation * p;
+                    let p = vec3(p.x, p.y, along * length);
+                    v.position = source.translation + rotation * p + orbit;
                     v.normal = Vec4::ZERO;
                 }
                 crate::render_fx::skin_effect(mesh, time, 1.);
             }
         }
-        // From the shoulder camera the narrow, cutout cone is viewed nearly
-        // end-on. Keep a continuous, camera-facing core between the same two
-        // collision endpoints, using the original purple beam texture.
-        let axis = (end - source.translation) / length;
-        let side = axis
-            .cross(camera - source.translation.lerp(end, 0.5))
-            .try_normalize()
-            .unwrap_or(rotation * Vec3::X)
-            * 2.;
-        let scroll = time * -2.;
-        let vertices = [
-            (source.translation - side, vec2(0., scroll)),
-            (end - side, vec2(0., scroll + length / 128.)),
-            (end + side, vec2(1., scroll + length / 128.)),
-            (source.translation + side, vec2(1., scroll)),
-        ]
-        .into_iter()
-        .map(|(position, uv)| Vertex {
-            position, uv, normal: Vec4::ZERO, color: [255; 4],
-        })
-        .collect();
-        crate::render_fx::effect(&Mesh {
-            vertices,
-            indices: vec![0, 1, 2, 0, 2, 3],
-            texture: self.core.meshes.first().and_then(|m| m.texture.clone()),
-        }, crate::materials::Blend::AlphaAdd);
+        // Native draws only the fx_beam pieces (EyestaffBeam: two blue orbiting
+        // strands and the +skin2 purple core, whose eyebeam5 stage is alphatest
+        // >= 0.9). No extra camera-facing ribbon: it made the beam a solid,
+        // over-wide purple line.
     }
 }
 pub(super) struct Art {
@@ -169,10 +154,22 @@ pub(super) struct Art {
     templates: Vec<Attached>,
     emitters: BTreeMap<(usize, u32), Attached>,
     pub atmosphere: std::cell::RefCell<Atmosphere>,
+    /// `card_impact_decal` (decals.shader: clampmap scorch.tga, alpha blend).
+    scorch: Option<Texture2D>,
+    /// World impact marks: (impact id, origin, normal, spin, birth on the effect clock).
+    marks: Vec<(u32, Vec3, Vec3, f32, f32)>,
 }
+/// fx_eyestaff_spiral.tik / prj_eyestaff_comet.tik: `impactmarkradius 300`.
+const MARK_RADIUS: f32 = 300.;
+/// cgamex86 CG_AddMarks (0x3001e540): a mark is freed 10000 ms after it is made and
+/// its alpha ramps down over the last 1000 ms.
+const MARK_LIFE: f32 = 10.;
+const MARK_FADE: f32 = 1.;
+const MAX_MARKS: usize = 32;
 impl Art {
     pub fn clear(&mut self) {
         self.emitters.clear();
+        self.marks.clear();
     }
     pub fn load(a: &mut Assets, specs: &BTreeMap<String, texture::MaterialSpec>) -> Result<Self> {
         let mut props = vec![];
@@ -185,12 +182,16 @@ impl Art {
             ("fx_blunderproj", "idle"),
             ("fx_blundersplode_wall", "idle"),
             ("fx_shockwave", "idle"),
+            ("fx_wave", "idle"),
         ] {
             props.push(
                 Prop::load_animation(a, name, clip, specs).with_context(|| name.to_string())?,
             );
         }
         let mut templates = vec![];
+        // Eye Staff sprites (meta.spr 16 px, meta_ring 32 px, fire9, rsmoke1) use the
+        // CE-verified engine sprite rule: half-extent = texture width / 2 * scale, scalerate
+        // adds to scale. This renderer's baseline assumes 64 px, so 16 px meta drew 4x too big.
         for (name, burst) in [
             ("fx_eyestaff_charge", false),
             ("fx_eyestaff_spiral", false),
@@ -209,16 +210,19 @@ impl Art {
                 } else {
                     Attached::load(a, name, specs)?
                 }
-                .with_context(|| format!("Missing {name} particles"))?,
+                .with_context(|| format!("Missing {name} particles"))
+                .map(|t| if name.contains("eyestaff") { t.engine_sprite_size() } else { t })?,
             );
         }
         templates[0].orient_velocity("spiral");
         templates[0].orient_velocity("pulsetest");
-        // Hundreds of overlapping charge sprites otherwise cover the entire
-        // beam at the gameplay camera distance. Keep their travel and cadence,
-        // reducing only the billboard size and accumulated brightness.
-        templates[0].resize(0.2);
-        templates[0].attenuate(0.45);
+        // fx_eyestaff_charge `splash` anim: `entry originspawn` of 200 meta
+        // sprites when the beam ignites (posted 2.15 s after the attack starts).
+        templates.push(
+            Attached::load_clip_bursts(a, "fx_eyestaff_charge", Some("splash"), 0.05, specs)?
+                .context("Missing fx_eyestaff_charge splash burst")?
+                .engine_sprite_size(),
+        );
         templates[4].orient_velocity("burst0");
         templates[4].orient_velocity("burst1");
         Ok(Self {
@@ -228,6 +232,10 @@ impl Art {
             templates,
             emitters: Default::default(),
             atmosphere: Default::default(),
+            scorch: texture::resolve(a, "card_impact_decal", specs)
+                .and_then(|path| texture::decode(a, &path).ok())
+                .map(|i| Texture2D::from_rgba8(i.width, i.height, &i.pixels)),
+            marks: Vec::new(),
         })
     }
     pub fn cannon(&mut self, pose: Transform, scale: f32, time: f32, fullbright: bool) {
@@ -238,7 +246,7 @@ impl Art {
         s: &State,
         camera: Vec3,
         fullbright: bool,
-        first_person: bool,
+        _first_person: bool,
         body: &crate::character::SkinMaterial,
     ) {
         let mut active = BTreeSet::new();
@@ -256,9 +264,7 @@ impl Art {
                 .or_insert_with(|| self.templates[0].fork())
                 .draw(
                     c.age as f32,
-                    // The hand is much closer to the eye in first person.
-                    // Keep the charge glow from obscuring the beam and aim.
-                    if first_person { 0.65 } else { 1. },
+                    1.,
                     |t, _| {
                         let mut pose = c.trail.sample(t, c.pose);
                         pose.translation += view_offset;
@@ -272,10 +278,29 @@ impl Art {
                     camera,
                     &atmosphere,
                 );
+            if !c.alternate && c.age >= 2.15 {
+                let key = (10, c.id);
+                active.insert(key);
+                self.emitters
+                    .entry(key)
+                    .or_insert_with(|| self.templates[10].fork())
+                    .draw(
+                        (c.age - 2.15) as f32,
+                        1.,
+                        |t, _| {
+                            let mut pose = c.trail.sample(t + 2.15, c.pose);
+                            pose.translation += view_offset;
+                            pose
+                        },
+                        |_, _, on| on,
+                        camera,
+                        &atmosphere,
+                    );
+            }
             if !c.alternate && c.age >= 2.3 {
                 body.bind();
                 self.beam
-                    .draw(&mut self.props[4], source, c.end, c.age as f32, camera);
+                    .draw(&mut self.props[4], source, c.end, c.age as f32, 1.5);
             }
         }
         if let Some((age, pose)) = s.ignition {
@@ -315,6 +340,19 @@ impl Art {
             body.bind();
             if stop.is_none() {
                 self.props[index].draw_frame(p.pose(), 1., fullbright, p.age as f32, true);
+            }
+            // fx_eyestaff_spiral idle frame 0: hardlinked `originspawn` of fx_wave,
+            // scale 2 + 1.3/s, alpha 0.25 with a 0.5 s fade-in, 200 deg/s spin, life 4.
+            // `dietouch` ("die when they touch a solid", cgamex86): gone at impact.
+            if p.kind == Kind::Spiral && stop.is_none() && age < 4. {
+                let pose = p.trail.sample(age.min(p.age as f32), p.pose());
+                let pose = Transform {
+                    rotation: pose.rotation * Quat::from_rotation_z((200. * age).to_radians()),
+                    ..pose
+                };
+                for mesh in self.props[8].meshes_at(pose, 2. + 1.3 * age, true, age, true) {
+                    crate::render_fx::skin_effect(mesh, age, 0.25 * (age / 0.5).min(1.));
+                }
             }
             if p.kind == Kind::Cannon {
                 let last = (p.age as f32 * 50.).floor() as u32;
@@ -473,6 +511,58 @@ impl Art {
             }
         }
         self.emitters.retain(|key, _| active.contains(key));
+        drop(atmosphere);
+        self.draw_marks(s);
+    }
+    /// Spiral and comet explosions on world surfaces leave `card_impact_decal`.
+    /// Shots that hit an actor or expire in the air leave none.
+    fn draw_marks(&mut self, s: &State) {
+        let Some(texture) = self.scorch.clone() else {
+            return;
+        };
+        let now = crate::render_fx::time();
+        for p in &s.impacts {
+            let world = p.kind != Kind::Cannon
+                && !p.actor
+                && p.source.as_ref().is_some_and(|q| q.age + 1e-6 < q.life_time());
+            if world && !self.marks.iter().any(|m| m.0 == p.id) {
+                if self.marks.len() >= MAX_MARKS {
+                    self.marks.remove(0);
+                }
+                let spin = (p.id.wrapping_mul(2654435761) >> 8) as f32 / (1u32 << 24) as f32
+                    * std::f32::consts::TAU;
+                self.marks
+                    .push((p.id, p.origin, p.normal, spin, now - p.age as f32));
+            }
+        }
+        self.marks
+            .retain(|m| (-1. ..MARK_LIFE).contains(&(now - m.4)));
+        for &(_, origin, normal, spin, birth) in &self.marks {
+            let age = now - birth;
+            let alpha = ((MARK_LIFE - age) / MARK_FADE).clamp(0., 1.);
+            let x = normal.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
+            let y = normal.cross(x);
+            let (sin, cos) = spin.sin_cos();
+            let (x, y) = (
+                (x * cos + y * sin) * MARK_RADIUS,
+                (y * cos - x * sin) * MARK_RADIUS,
+            );
+            let center = origin + normal * 0.5;
+            let color = Color::new(1., 1., 1., alpha);
+            let mesh = Mesh {
+                vertices: [
+                    (center - x - y, vec2(0., 0.)),
+                    (center + x - y, vec2(1., 0.)),
+                    (center + x + y, vec2(1., 1.)),
+                    (center - x + y, vec2(0., 1.)),
+                ]
+                .map(|(p, uv)| Vertex::new(p.x, p.y, p.z, uv.x, uv.y, color))
+                .to_vec(),
+                indices: vec![0, 1, 2, 0, 2, 3],
+                texture: Some(texture.clone()),
+            };
+            crate::render_fx::effect(&mesh, crate::materials::Blend::Alpha);
+        }
     }
 }
 
@@ -483,6 +573,6 @@ impl EnemyBeam {
         Ok(Self { rig: BeamRig::load(a, specs)?, outer: Prop::load(a, "fx_beam", specs)? })
     }
     pub(crate) fn draw(&mut self, from: Vec3, to: Vec3, time: f32, camera: Vec3) {
-        self.rig.draw(&mut self.outer, Transform { translation: from, rotation: Quat::IDENTITY }, to, time, camera);
+        self.rig.draw(&mut self.outer, Transform { translation: from, rotation: Quat::IDENTITY }, to, time, 1.);
     }
 }

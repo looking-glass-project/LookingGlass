@@ -435,7 +435,9 @@ impl Boss {
             // Sustained paired hits otherwise accumulate height indefinitely:
             // this walking boss has no airborne gravity step. Keep the original
             // impulse/damping, but commit displacement through supported motion.
-            self.at = combat::walk_body(world, self.at, push.truncate().extend(0.), self.target().half);
+            self.at = combat::step_supported(
+                world, self.at, push.truncate().extend(0.), self.target().half, 0, 18.,
+            );
         } else {
             self.at += push;
         }

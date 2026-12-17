@@ -16,14 +16,62 @@ impl Centipede {
     pub fn slide_start(&self) -> f32 {
         self.shove_start() + self.data.rigs["c_armyant"].duration("attack_2_start")
     }
-    pub fn finish_intro(&mut self, w: &World, p: &mut Player) -> Result<()> {
+    // Rebuild offsets from the current pose, including after a skip or restore.
+    // Never project the airborne slide onto the terrain.
+    pub(super) fn snap_walkers(&mut self, w: &World) {
+        self.snap.clear();
+        let floor = |at: Vec3| {
+            let half = vec3(6., 6., 8.);
+            w.actor_footing(at, Vec3::Z * half.z, half, 80.)
+                .map(|feet| feet.z - at.z)
+        };
+        if self.scripted() && (self.saved.phase != Phase::Intro || self.saved.time < self.slide_start()) {
+            if let Some((_, _, _, p, _)) = self.alice_performance_raw() {
+                if let Some(dz) = floor(p.translation) {
+                    self.snap.insert("alice".into(), dz);
+                }
+            }
+        }
+        for (name, base) in &self.data.ants {
+            let (.., p) = self.ant_performance_raw(name, *base);
+            if let Some(dz) = floor(p.translation) {
+                self.snap.insert(name.clone(), dz);
+            }
+        }
+    }
+    pub(super) fn step_fake(&mut self, w: &World) {
+        let elapsed = self.saved.time - self.slide_start();
+        if elapsed < 0. {
+            self.fake = None;
+            return;
+        }
+        let elapsed = elapsed.min(3.);
+        if self.fake.as_ref().is_none_or(|(_, t)| *t > elapsed) {
+            let mut start = Player::new(self.data.points["alice_pos1"].translation);
+            start.grounded = true;
+            self.fake = Some((start, 0.));
+        }
+        let (body, t) = self.fake.as_mut().unwrap();
+        while *t + crate::movement::FIXED_DT <= elapsed {
+            body.tick(w, crate::movement::Controls::default());
+            *t += crate::movement::FIXED_DT;
+        }
+    }
+    pub fn finish_intro(&mut self, w: &mut World, p: &mut Player) -> Result<()> {
         crate::cinematic::land_player(p, w, self.data.points["alice_slide_pos1"])?;
         self.phase(Phase::Slide);
+        w.scripted_slide = true;
+        self.snap_walkers(w);
         Ok(())
     }
     pub fn advance_scene(&mut self, map: &Bsp, w: &mut World, p: &mut Player) -> Result<()> {
+        // The tunnel slope is unwalkable in the original: Alice slides down it with
+        // gravity alone, no input needed.
+        w.scripted_slide = self.saved.phase == Phase::Slide
+            || self.saved.phase == Phase::Intro && self.saved.time >= self.slide_start();
         match self.saved.phase {
             Phase::Intro => {
+                self.step_fake(w);
                 if self.saved.time >= self.slide_start() + 3.5 {
                     self.finish_intro(w, p)?;
                 }
@@ -33,6 +81,7 @@ impl Centipede {
                     crate::cinematic::land_player(p, w, self.data.points["alice_pos3"])?;
                     self.saved.battle.shots.clear();
                     self.saved.battle.larvae.clear();
+                    self.saved.battle.larva_ids.clear();
                     self.phase(Phase::Drop);
                 }
             }
@@ -55,6 +104,9 @@ impl Centipede {
                 }
             }
             _ => {}
+        }
+        if self.scripted() {
+            self.snap_walkers(w);
         }
         Ok(())
     }
@@ -109,6 +161,13 @@ impl Centipede {
             .collect()
     }
     pub fn alice_performance(&self) -> Option<(&'static str, f32, bool, Transform, f32)> {
+        let mut out = self.alice_performance_raw();
+        if let (Some(o), Some(dz)) = (&mut out, self.snap.get("alice")) {
+            o.3.translation.z += dz;
+        }
+        out
+    }
+    fn alice_performance_raw(&self) -> Option<(&'static str, f32, bool, Transform, f32)> {
         let t = self.saved.time;
         match self.saved.phase {
             Phase::Intro => {
@@ -123,10 +182,12 @@ impl Centipede {
                 p.translation = p.translation.lerp(goal.translation, f);
                 if t >= self.slide_start() {
                     let elapsed = t - self.slide_start();
-                    p.translation = p.translation.lerp(
-                        self.data.points["alice_slide_pos1"].translation,
-                        (elapsed / 3.).clamp(0., 1.),
-                    );
+                    if let Some((body, _)) = &self.fake {
+                        p.translation = body.feet;
+                    }
+                    if elapsed >= 3. {
+                        p.translation = self.data.points["alice_slide_pos1"].translation;
+                    }
                     Some(("slide", elapsed, true, p, 1.))
                 } else {
                     Some((
@@ -190,6 +251,17 @@ impl Centipede {
         }
     }
     pub fn ant_performance(
+        &self,
+        name: &str,
+        base: Transform,
+    ) -> (&'static str, f32, bool, Transform) {
+        let mut out = self.ant_performance_raw(name, base);
+        if let Some(dz) = self.snap.get(name) {
+            out.3.translation.z += dz;
+        }
+        out
+    }
+    fn ant_performance_raw(
         &self,
         name: &str,
         base: Transform,
@@ -296,19 +368,33 @@ impl Centipede {
     }
     pub fn boss_lights(&self) -> Vec<crate::lighting::Light> {
         let b = &self.saved.battle;
+        let mut lights = Vec::new();
         if self.saved.phase == Phase::Fight
             && (b.action == battle::Action::Ready || b.weak(&self.data))
         {
-            vec![crate::lighting::Light {
+            lights.push(crate::lighting::Light {
                 position: b.tag(&self.data, "tag_target").translation,
                 color: vec3(1., 0.2, 0.2),
                 radius: 250.,
                 only_models: false,
+                additive: false,
                 flare: false,
-            }]
-        } else {
-            vec![]
+            });
         }
+        // c_larva.tik: every live larva carries a dim red dlight just above its feet.
+        if self.saved.phase == Phase::Fight {
+            for l in b.larvae.iter().filter(|l| l.health > 0.) {
+                lights.push(crate::lighting::Light {
+                    position: l.feet + Vec3::Z * 10.,
+                    color: vec3(0.25, 0., 0.),
+                    radius: 50.,
+                    only_models: false,
+                    additive: false,
+                    flare: false,
+                });
+            }
+        }
+        lights
     }
     pub fn scene_sounds(
         &self,

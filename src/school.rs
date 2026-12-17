@@ -40,6 +40,13 @@ const OBJECTS: &[&str] = &[
     "bookshelf2",
     "library_spiral_lift",
     "elevator2",
+    // Fixed braces and arms around the elevator shaft; the script never moves them.
+    "elevator2_arm2_left",
+    "elevator2_arm2_right",
+    "elevator2_brace_left",
+    "elevator2_brace_right",
+    "elevator2_arm_left",
+    "elevator2_arm_right",
     "observatory_clip",
     "removeme",
     "flyingsupport1",
@@ -244,6 +251,7 @@ impl School {
         clocks: &mut Vec<crate::audio::world::Clock>,
     ) {
         self.return_sound(loops, clocks);
+        self.theatre_child_sounds(clocks);
         loops.push(crate::audio::LoopCue {
             id: 1002,
             path: "sound/world/mover/flapping_door_loop.wav",
@@ -408,8 +416,8 @@ impl School {
             for name in ["secret_shelf", "shelf_book"] {
                 s.object_mut(name).pose.origin.y += 648.;
             }
-            s.object_mut("bookshelf1").pose.angles.y = 45.;
-            s.object_mut("bookshelf2").pose.angles.y = -45.;
+            s.object_mut("bookshelf1").pose.angles.y = -45.;
+            s.object_mut("bookshelf2").pose.angles.y = 45.;
             for o in &mut s.objects {
                 o.collider = Collider::model(map, o.model, o.pose.origin, o.pose.rotation(), true)?;
             }
@@ -719,7 +727,7 @@ impl School {
                         let o = self.object_mut(&format!("bookshelf{}", i + 1));
                         o.move_to(
                             Pose {
-                                angles: vec3(0., if i == 0 { 45. } else { -45. }, 0.),
+                                angles: vec3(0., if i == 0 { -45. } else { 45. }, 0.),
                                 ..o.base
                             },
                             2.,
@@ -1412,7 +1420,8 @@ pub fn check_footing(assets: &mut Assets) -> Result<()> {
     for fps in [30, 60, 144] {
         let mut cases = 0;
         for y in (3220..=3380).step_by(20) {
-            for x in (-120..=560).step_by(20) {
+            // Include the outward slopes as well as the original central drop cases.
+            for x in (-440..=880).step_by(20) {
                 let start = vec3(x as f32, y as f32, 540.);
                 if !world.body_clear(start) {
                     continue;
@@ -1433,6 +1442,13 @@ pub fn check_footing(assets: &mut Assets) -> Result<()> {
                     "Shelf drop never grounded from {start:?} at {fps} Hz: {:?}",
                     p.feet
                 );
+                if y == 3300 && (x == -360 || x == 800) {
+                    anyhow::ensure!(
+                        p.feet.z > 380. && p.ground_normal.z < 0.8,
+                        "Missed the tipped shelf from {start:?} at {fps} Hz: {:?}",
+                        p.feet
+                    );
+                }
                 let mut farthest = 0_f32;
                 for d in 0..8 {
                     let mut walker = p.clone();
@@ -1484,7 +1500,7 @@ pub fn check_footing(assets: &mut Assets) -> Result<()> {
                 );
             }
         }
-        anyhow::ensure!(cases == 315, "Shelf test coverage changed: {cases}");
+        anyhow::ensure!(cases == 603, "Shelf test coverage changed: {cases}");
         println!("PASS {fps} Hz: {cases} shelf landings, eight walking directions and a jump from each; no blocked or embedded bodies");
     }
     for name in ["bookshelf1", "bookshelf2"] {

@@ -256,6 +256,10 @@ pub struct Watch {
     pitch: f32,
 }
 impl Watch {
+    /// A fixed head turn in radians, for poses the original sets directly.
+    pub fn fixed(yaw: f32, pitch: f32) -> Self {
+        Self { yaw, pitch }
+    }
     pub fn valid(&self) -> bool {
         self.yaw.is_finite()
             && self.pitch.is_finite()

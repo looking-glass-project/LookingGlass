@@ -327,6 +327,7 @@ impl LevelController for Castle {
         }
         self.rebuild(map)?;
         w.set_dynamic(fixed.iter().cloned().chain(self.colliders()).collect());
+        w.set_bodies(self.cast_bodies());
         self.player_pose = Transform {
             translation: p.feet,
             rotation: Quat::from_rotation_z(p.script_facing),

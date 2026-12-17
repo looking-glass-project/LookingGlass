@@ -168,9 +168,9 @@ pub(super) fn check(assets: &mut Assets) -> Result<()> {
                 if name == "wforest" {
                     ensure!(
                         world.liquid_at(g.target(0).center) & 8 == 0
-                            && world.liquid_at(g.feet + Vec3::Z * 4.) & 8 != 0
-                            && g.feet.z > start.z + 16.,
-                        "Submerged ambush: {start:?} -> {:?}", g.feet
+                            && world.liquid_at(g.origin() + Vec3::Z * 4.) & 8 != 0
+                            && g.origin().z > start.z + 16.,
+                        "Submerged ambush: {start:?} -> {:?}", g.origin()
                     );
                 }
                 if name == "grounds2" {

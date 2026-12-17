@@ -132,11 +132,10 @@ class SchoolReturnPair(SchoolPair):
         # sideways endpoint at (272,4160) lies over the lower library floor.
         departure = tuple(self.bodies()[0 if self.first == 'host' else 1]['player']['feet'])
         self.passage([(departure, False), ((272, 4160, 64), False), ((700, 4096, 64), False)])
-        self.legs([((884, 4056, 64), False), ((0, 4096, 64), False)])
-        self.passage([((0, 3500, 64), False)])
-        self.legs([((-180, 3500, 64), False), ((-180, 3300, 64), False), ((-140, 3300, 64), False)])
-        self.passage([((208, 3300, 400), True), ((412, 3535, 384), True)])
-        self.legs([((688, 4112, 384), True), ((692, 4170, 384), False)])
+        self.legs([((884, 4056, 64), False), ((456, 4096, 64), False)])
+        self.passage([((456, 3500, 64), False)])
+        self.climb_library_shelf(returning=True)
+        self.legs([((900, 4096, 384), False), ((688, 4112, 384), True), ((692, 4170, 384), False)])
         self.until(lambda: all(self.state(r)['phase'] == 'Open' for r in self.reports), 15)
         assert all(not b['stats']['school_items']['star'] and b['stats']['school_items']['potion']
                    for r in self.reports for b in self.bodies(r)), 'Star consumption changed personal potion'

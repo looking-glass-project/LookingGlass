@@ -16,8 +16,10 @@ struct Layer {
 }
 pub struct Art {
     props: Vec<crate::weapons::Prop>,
+    /// `grow` clip meshes: a new drop builds itself before settling into `idle`.
+    growing: Vec<crate::weapons::Prop>,
     layers: Vec<Vec<Layer>>,
-    effects: Vec<crate::pickup_effects::Effect>,
+    pub(crate) effects: Vec<crate::pickup_effects::Effect>,
     materials: [Rc<Material>; 2],
 }
 pub const GRADES: [Grade; 4] = [Grade::Small, Grade::Medium, Grade::Large, Grade::Super];
@@ -27,6 +29,7 @@ impl Art {
         specs: &BTreeMap<String, texture::MaterialSpec>,
     ) -> Result<Self> {
         let mut props = Vec::new();
+        let mut growing = Vec::new();
         let mut layers = Vec::new();
         let mut textures = BTreeMap::<String, Texture2D>::new();
         let direct = BTreeMap::new();
@@ -35,6 +38,12 @@ impl Art {
                 assets,
                 grade.model(),
                 "idle",
+                &direct,
+            )?);
+            growing.push(crate::weapons::Prop::load_animation(
+                assets,
+                grade.model(),
+                "grow",
                 &direct,
             )?);
             let shader = format!("models/weapons/metaessence/skin{:02}", 4 - i);
@@ -72,6 +81,7 @@ impl Art {
         }
         Ok(Self {
             props,
+            growing,
             layers,
             effects: GRADES
                 .iter()
@@ -88,11 +98,23 @@ impl Art {
         eye: Vec3,
         clock: f32,
     ) {
+        self.draw_with(grade, origin, atmosphere, eye, clock, None);
+    }
+    /// `growing` is the seconds into the authored `grow` clip for a freshly dropped item.
+    pub fn draw_with(
+        &mut self,
+        grade: Grade,
+        origin: Vec3,
+        atmosphere: &Atmosphere,
+        eye: Vec3,
+        clock: f32,
+        growing: Option<f32>,
+    ) {
         if crate::render_fx::active() {
-            self.draw_inner(grade, origin, atmosphere, eye, clock);
+            self.draw_inner(grade, origin, atmosphere, eye, clock, growing);
         } else {
             crate::render::depth_read_only(|| {
-                self.draw_inner(grade, origin, atmosphere, eye, clock)
+                self.draw_inner(grade, origin, atmosphere, eye, clock, growing)
             });
         }
     }
@@ -103,22 +125,21 @@ impl Art {
         atmosphere: &Atmosphere,
         eye: Vec3,
         clock: f32,
+        growing: Option<f32>,
     ) {
         let i = GRADES.iter().position(|g| *g == grade).unwrap();
         for (filter, material) in self.materials.iter().enumerate() {
             atmosphere.apply(material, eye);
             material.set_uniform("FogMode", if filter == 1 { 2_f32 } else { 1. });
         }
-        let meshes = self.props[i].meshes_at(
-            crate::skeletal::Transform {
-                translation: origin,
-                rotation: Quat::from_rotation_z(clock * 0.4),
-            },
-            1.,
-            true,
-            clock,
-            true,
-        );
+        let pose = crate::skeletal::Transform {
+            translation: origin,
+            rotation: Quat::IDENTITY, // native essences bob and animate their texture but do not rotate
+        };
+        let meshes = match growing {
+            Some(age) => self.growing[i].meshes_at(pose, 1., true, age, false),
+            None => self.props[i].meshes_at(pose, 1., true, clock, true),
+        };
         for mesh in meshes {
             let uv: Vec<_> = mesh.vertices.iter().map(|v| v.uv).collect();
             let mut queued = Vec::new();
@@ -153,7 +174,10 @@ impl Art {
             }
         }
         gl_use_default_material();
-        self.effects[i].draw(clock, origin, 0.4, eye, atmosphere);
+        // While growing, the clip's own emitters (drawn by the caller) replace the idle sparks.
+        if growing.is_none() {
+            self.effects[i].draw(clock, origin, 0., eye, atmosphere);
+        }
     }
 }
 
@@ -218,7 +242,7 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
     let mut stats = Stats::default();
     stats.loot.insert(
         "render".into(),
-        Loot {
+        Loot { pending: Vec::new(),
             awarded: (0..4).collect(),
             drops: GRADES
                 .into_iter()
@@ -229,6 +253,7 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
                     origin: vec3(-75. + i as f32 * 50., 0., 0.),
                     grade,
                     remaining: 5.,
+                    age: 99.,
                 })
                 .collect(),
         },
@@ -236,6 +261,22 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
     let stats: Stats = serde_json::from_slice(&serde_json::to_vec(&stats)?)?;
     stats.validate_save()?;
     let placed = stats.loot["render"].pickups("placed");
+    let drops = art.essence_lights(&[], &stats, "render", 2.);
+    let lights = art.essence_lights(&placed, &Stats::default(), "placed", 2.);
+    ensure!(drops.len() == 4 && lights.len() == 4, "Missing essence emitters: {lights:?} / {drops:?}");
+    for (i, (light, drop)) in lights.iter().zip(&drops).enumerate() {
+        ensure!(
+            light.position == drop.position && light.position.z > placed[i].origin.z
+                && light.radius == 75. + i as f32 * 25. && light.additive,
+            "Invalid essence light {i}: {light:?} / {drop:?}"
+        );
+    }
+    let mut hidden = stats.clone();
+    for drop in &mut hidden.loot.get_mut("render").unwrap().drops {
+        drop.pending = true;
+        drop.age = 0.;
+    }
+    ensure!(art.essence_lights(&[], &hidden, "render", 2.).is_empty(), "Hidden drop emits light");
     let eye = vec3(0., -220., 48.);
     let camera = Camera3D {
         position: eye,
@@ -307,6 +348,10 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
     collected
         .collected
         .extend(placed.iter().map(|p| p.id.clone()));
+    ensure!(
+        art.essence_lights(&placed, &collected, "placed", 2.).is_empty(),
+        "Collected essence emits light"
+    );
     clear_background(background);
     set_camera(&camera);
     let before = get_screen_data();

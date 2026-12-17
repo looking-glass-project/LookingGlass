@@ -55,7 +55,21 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
     let mut w = World::from_bsp(&map)?;
     let mut p = Player::spawn(&w, o.data.points["centipede2_start1"].translation)
         .context("Entry obstructed")?;
-    o.finish_intro(&w, &mut p)?;
+    let check_feet = |feet: Vec3| -> Result<()> {
+        let half = vec3(6., 6., 8.);
+        let center = feet + Vec3::Z * half.z;
+        let trace = w.sweep(center, center - Vec3::Z, half);
+        ensure!(
+            !trace.start_solid && trace.fraction < 1. && trace.normal.z >= 0.65,
+            "Unsupported Sanctum walker at {feet:?}"
+        );
+        Ok(())
+    };
+    check_feet(o.alice_performance().unwrap().3.translation)?;
+    for (name, base) in &o.data.ants {
+        check_feet(o.ant_performance(name, *base).3.translation)?;
+    }
+    o.finish_intro(&mut w, &mut p)?;
     o.event("Centipede2_MinHealth_Reset");
     let mut stats = Stats::for_level("centipede2", None);
     stats.god = true;
@@ -244,6 +258,8 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
             }
             ensure!(
                 o.saved.phase == Phase::Slide
+                    && w.scripted_slide
+                    && !o.snap.contains_key("alice")
                     && p.feet
                         .distance(o.data.points["alice_slide_pos1"].translation)
                         < 8.,
@@ -300,13 +316,18 @@ pub(crate) fn drive(_a: &mut Assets, r: &mut crate::route::Route) -> Result<()> 
             break;
         }
         let delta = (b.pose.translation - r.player.feet).truncate();
-        let wish = if delta.length() > 390. {
-            delta.normalize_or_zero()
-        } else if delta.length() < 350. {
-            -delta.normalize_or_zero()
-        } else {
-            Vec2::ZERO
-        };
+        // Circle across the line of fire as in the co-op driver. Retreating
+        // straight back lets the Centipede pin Alice against the tunnel wall.
+        let toward = delta.normalize_or_zero();
+        let radial = ((delta.length() - 350.) / 80.).clamp(-1., 1.);
+        let tangent = vec2(-toward.y, toward.x);
+        let mut wish = (toward * radial + tangent * 0.55).normalize_or_zero();
+        // Steer back onto the central floor before the outer trench. Its
+        // lower floor is outside the boss's walking and crush reach.
+        let inward = (o.data.points["alice_pos2"].translation - r.player.feet).truncate();
+        if inward.length() > 950. && wish.dot(inward) < 0. {
+            wish = (wish + inward.normalize() * 1.5).normalize_or_zero();
+        }
         r.aim_at = if b.weak(&o.data) {
             Some(BASE)
         } else {
@@ -324,6 +345,7 @@ pub(crate) fn drive(_a: &mut Assets, r: &mut crate::route::Route) -> Result<()> 
         };
         r.tick(Controls {
             wish,
+            run: true,
             ..Default::default()
         })?;
         let b = &owner(&r).saved.battle;
@@ -521,6 +543,7 @@ pub(super) fn render(a: &mut Assets) -> super::super::BoxFuture<'_> {
                 }
             }
             o.rebuild(&scene.map)?;
+            o.snap_walkers(&scene.world);
             let camera = o.camera(&scene.world).unwrap_or_else(|| {
                 crate::cinematic::Camera::look(
                     o.saved.battle.pose.translation + vec3(-480., -480., 140.),

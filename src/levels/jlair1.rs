@@ -287,6 +287,16 @@ impl Curiosity {
     }
 }
 impl LevelController for Curiosity {
+    fn visit_essences(&self, local: Option<usize>, emit: &mut dyn FnMut(crate::loot::Grade, Vec3, f32)) {
+        if self.saved.essence_live {
+            for (i, &at) in self.essence.iter().enumerate() {
+                if self.essence_visible(i, local) {
+                    emit(crate::loot::Grade::Small, at, crate::render_fx::time());
+                }
+            }
+        }
+    }
+
     fn id(&self) -> &'static str {
         "jlair1"
     }

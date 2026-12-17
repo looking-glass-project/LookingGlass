@@ -32,7 +32,7 @@ impl Grade {
             Self::Super => "w_me_super",
         }
     }
-    fn duration(self) -> f32 {
+    pub fn duration(self) -> f32 {
         match self {
             Self::Small => 40.,
             Self::Medium => 20.,
@@ -65,26 +65,46 @@ pub struct Drop {
     pub origin: Vec3,
     pub grade: Grade,
     pub remaining: f32,
+    /// Seconds since it appeared; saves from before this field count as grown.
+    #[serde(default = "grown")]
+    pub age: f32,
 }
+fn grown() -> f32 {
+    GROW_CLIP_SECONDS
+}
+/// The authored `grow` clip (30 fps, identical for every grade) turns solid at frame 40.
+pub const GROW_SECONDS: f32 = 40. / 30.;
+/// Whole `grow` clip: 121 frames at 30 fps, then the item idles.
+pub const GROW_CLIP_SECONDS: f32 = 121. / 30.;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Loot {
     pub awarded: BTreeSet<usize>,
     pub drops: Vec<Drop>,
+    /// Defeated enemies whose essence appears once the corpse has gone.
+    #[serde(default)]
+    pub pending: Vec<(f32, Drop)>,
 }
+/// Seconds a corpse lingers before its essence is released.
+pub const CORPSE_SECONDS: f32 = 4.;
 impl Loot {
     pub fn available(&self) -> impl Iterator<Item = &Drop> {
         self.drops.iter().filter(|d| !d.pending)
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.awarded.len() <= 4096 && self.drops.len() <= 4096,
+            self.awarded.len() <= 4096 && self.drops.len() + self.pending.len() <= 4096,
             "Too many saved drops"
         );
         let mut ids = BTreeSet::new();
-        for d in &self.drops {
+        for (wait, _) in &self.pending {
+            ensure!(*wait > 0. && *wait <= CORPSE_SECONDS, "Invalid saved drop delay");
+        }
+        for d in self.drops.iter().chain(self.pending.iter().map(|(_, d)| d)) {
             ensure!(
                 ids.insert(d.id)
                     && self.awarded.contains(&d.id)
+                    && d.age.is_finite()
+                    && d.age >= 0.
                     && d.origin.is_finite()
                     && d.origin.abs().max_element() <= 100000.
                     && d.remaining > 0.
@@ -98,11 +118,12 @@ impl Loot {
         if !dt.is_finite() || dt <= 0. {
             return;
         }
-        self.drops.retain_mut(|d| {
+        let advance = |d: &mut Drop, elapsed: f32| {
             if d.pending {
                 return true;
             }
-            d.remaining -= dt;
+            d.age += elapsed;
+            d.remaining -= elapsed;
             while d.remaining <= 0. {
                 let Some(next) = d.grade.smaller() else {
                     return false;
@@ -111,13 +132,29 @@ impl Loot {
                 d.remaining += next.duration();
             }
             true
+        };
+        self.drops.retain_mut(|d| advance(d, dt));
+        self.pending.retain_mut(|(wait, d)| {
+            *wait -= dt;
+            if *wait > 0. {
+                return true;
+            }
+            // Only the part of the tick after release advances the grow clip.
+            if advance(d, -*wait) {
+                self.drops.push(d.clone());
+            }
+            false
         });
     }
     pub fn defeated(&mut self, before: &[Source], after: &[Source], world: &World) {
         // Reserve the award on the live-to-dead transition. Its lifetime
         // starts only when the corresponding body finishes fading or leaves.
-        for d in self.drops.iter_mut().filter(|d| d.pending) {
+        let queued = self.pending.iter_mut().map(|(_, d)| d);
+        for d in self.drops.iter_mut().chain(queued).filter(|d| d.pending) {
             d.pending = after.iter().any(|s| s.id == d.id && s.dead && s.corpse_visible);
+            if !d.pending {
+                d.age = 0.;
+            }
         }
         for s in after.iter().filter(|s| s.dead) {
             // Old corpses, scripted hiding and despawning do not create fresh rewards.
@@ -131,17 +168,25 @@ impl Loot {
             } else {
                 start.lerp(start - Vec3::Z * 4096., floor.fraction)
             };
-            self.drops.push(Drop {
+            let drop = Drop {
                 pending: s.corpse_visible,
                 id: s.id,
                 origin,
                 grade: s.grade,
                 remaining: s.grade.duration(),
-            });
+                age: 0.,
+            };
+            if s.corpse_visible {
+                // Released (and its grow clip started) when the body finishes fading.
+                self.drops.push(drop);
+            } else {
+                self.pending.push((CORPSE_SECONDS, drop));
+            }
         }
     }
     pub fn pickups(&self, visit: &str) -> Vec<Pickup> {
         self.available()
+            .filter(|d| d.age >= GROW_SECONDS)
             .map(|d| Pickup {
                 id: format!("drop:{visit}:{}", d.id),
                 model: d.grade.model().into(),
@@ -208,7 +253,7 @@ pub fn check_school_contacts(assets: &mut crate::assets::Assets) -> Result<()> {
                 stats.spend_will(spent);
                 stats.loot.insert(
                     "skool1$first".into(),
-                    Loot {
+                    Loot { pending: Vec::new(),
                         awarded: BTreeSet::from([9]),
                         drops: vec![Drop {
                             pending: false,
@@ -216,6 +261,7 @@ pub fn check_school_contacts(assets: &mut crate::assets::Assets) -> Result<()> {
                             origin,
                             grade: Grade::Small,
                             remaining: 15.,
+                            age: 99.,
                         }],
                     },
                 );
@@ -256,6 +302,28 @@ pub fn check_school_contacts(assets: &mut crate::assets::Assets) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn waiting_essence_validates_and_grows_only_after_release() {
+        let live = Source {
+            id: 9, feet: Vec3::ZERO, grade: Grade::Large, dead: false, corpse_visible: false,
+        };
+        let mut loot = Loot::default();
+        loot.defeated(&[live], &[Source { dead: true, ..live }], &World::fixture(&[]));
+        loot.validate().unwrap();
+        assert!(loot.available().next().is_none());
+        let mut invalid = loot.clone();
+        invalid.pending[0].0 = -1.;
+        assert!(invalid.validate().is_err());
+        let mut duplicate = loot.clone();
+        duplicate.drops.push(duplicate.pending[0].1.clone());
+        assert!(duplicate.validate().is_err());
+        loot.update(CORPSE_SECONDS + 0.5);
+        let drop = loot.available().next().unwrap();
+        assert_eq!(drop.age, 0.5);
+        assert_eq!(drop.remaining, Grade::Large.duration() - 0.5);
+        assert!(loot.pickups("test").is_empty());
+    }
+
+    #[test]
     fn fading_body_reserves_one_reward_without_drawing_collecting_or_decaying_it() {
         let world = World::fixture(&[]);
         let live = Source { id: 7, feet: Vec3::ZERO, grade: Grade::Large,
@@ -270,7 +338,10 @@ mod tests {
         assert!(tick(&mut stats, "map", 12., &[fading], &[fading], Vec3::ZERO, &world).is_empty());
         assert!(stats.loot["map"].pickups("map").is_empty());
         assert!(stats.loot["map"].available().next().is_none());
-        let reward = tick(&mut stats, "map", 0.1, &[fading], &[gone], Vec3::ZERO, &world);
+        // Released once the body is gone, then collectable after the grow clip's frame 40.
+        assert!(tick(&mut stats, "map", 0.1, &[fading], &[gone], Vec3::ZERO, &world).is_empty());
+        assert!(stats.loot["map"].available().next().is_some());
+        let reward = tick(&mut stats, "map", GROW_SECONDS, &[gone], &[gone], Vec3::ZERO, &world);
         assert_eq!(reward.len(), 1);
         assert_eq!((stats.sanity(), stats.will()), (90., 90.));
         assert!(tick(&mut stats, "map", 0.1, &[live], &[gone], Vec3::ZERO, &world).is_empty());
@@ -298,6 +369,7 @@ mod tests {
         let mut stats = Stats::default();
         // A full player leaves it available; an old live drop needs no migration.
         assert!(tick(&mut stats, "step", 0.1, &before, &after, feet, &world).is_empty());
+        tick(&mut stats, "step", CORPSE_SECONDS + GROW_SECONDS, &after, &after, vec3(9000., 0., 0.), &world);
         let origin = stats.loot["step"].drops[0].origin;
         let old_ray = world.sweep(feet + Vec3::Z * 24., origin + Vec3::Z * 24., Vec3::ZERO);
         assert!(
@@ -330,7 +402,7 @@ mod tests {
             stats.spend_will(50.);
             stats.loot.insert(
                 "corner".into(),
-                Loot {
+                Loot { pending: Vec::new(),
                     awarded: BTreeSet::from([4]),
                     drops: vec![Drop {
                         pending: false,
@@ -338,6 +410,7 @@ mod tests {
                         origin: Vec3::ZERO,
                         grade: Grade::Small,
                         remaining: 40.,
+                        age: 99.,
                     }],
                 },
             );
@@ -379,14 +452,16 @@ mod tests {
             &world
         )
         .is_empty());
+        tick(&mut stats, "school$first", CORPSE_SECONDS, &after, &after, vec3(9000., 0., 0.), &world);
         assert_eq!(stats.loot["school$first"].drops.len(), 1);
+        assert!(stats.loot["school$first"].pickups("school$first").is_empty());
         let mut restored: Stats =
             serde_json::from_str(&serde_json::to_string(&stats).unwrap()).unwrap();
         assert_eq!(
             tick(
                 &mut restored,
                 "school$first",
-                0.1,
+                GROW_SECONDS,
                 &after,
                 &after,
                 vec3(20., 0., 0.1),
@@ -414,7 +489,7 @@ mod tests {
     }
     #[test]
     fn decay_and_reload_preserve_tier_and_expiry() {
-        let mut a = Loot {
+        let mut a = Loot { pending: Vec::new(),
             awarded: BTreeSet::from([7]),
             drops: vec![Drop {
                 pending: false,
@@ -422,6 +497,7 @@ mod tests {
                 origin: Vec3::ZERO,
                 grade: Grade::Large,
                 remaining: 10.,
+                age: 99.,
             }],
         };
         a.update(10.);

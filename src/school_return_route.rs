@@ -122,13 +122,15 @@ pub fn drive(r: &mut Route) -> Result<()> {
     }
     board_spiral(r)?;
     r.ride_to(64.)?;
-    for goal in [vec3(272., 4160., 64.), vec3(0., 4096., 64.)] {
+    for goal in [vec3(272., 4160., 64.), vec3(456., 4096., 64.)] {
         r.walk(goal, false)?;
     }
-    r.navigate(vec3(0., 3500., 64.))?;
-    r.walk(vec3(-140., 3300., 64.), false)?;
-    r.navigate(vec3(208., 3300., 400.))?;
-    r.navigate(vec3(400., 3520., 384.))?;
+    // The right shelf leads up to the east balcony on the observatory side.
+    r.navigate(vec3(456., 3500., 64.))?;
+    r.walk(vec3(456., 3300., 64.), false)?;
+    r.navigate(vec3(916., 3300., 384.))?;
+    r.navigate(vec3(900., 3520., 384.))?;
+    r.walk(vec3(900., 4096., 384.), false)?;
     r.walk(vec3(692., 4096., 384.), false)?;
     r.walk(vec3(692., 4170., 384.), false)?;
     r.wait(1.5)?;

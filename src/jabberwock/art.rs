@@ -125,9 +125,9 @@ impl LevelArt for Art {
                 bright,
             );
         }
-        if let Some(at) = o.personal_essence(self.local_player) {
-            self.essence.draw(crate::loot::Grade::Medium, at, atm, camera, s.clock);
-        }
+        o.visit_essences(self.local_player, &mut |grade, at, clock| {
+            self.essence.draw(grade, at, atm, camera, clock);
+        });
         if o.personal_eye_visible(self.local_player) {
             self.eye
                 .draw_frame(o.data.points["eye_altar"], 1., bright, s.clock, true);

@@ -102,12 +102,16 @@ struct Centipede {
     poses: Vec<(usize, Vec3, Quat)>,
     alive: bool,
     arena_trigger: Collider,
+    /// The cutscene's stand-in Alice, launched by ant_trigger1 and left to slide on her own.
+    fake: Option<(Player, f32)>,
+    snap: std::collections::BTreeMap<String, f32>,
 }
 impl Centipede {
     fn load(a: &mut Assets, map: &Bsp) -> Result<Self> {
         let data = data::Data::load(a, map)?;
         let mut pose = data.points["centipede_actor1"];
-        pose.translation = World::from_bsp(map)?
+        let world = World::from_bsp(map)?;
+        pose.translation = world
             .actor_footing(
                 pose.translation,
                 vec3(0., 0., 226.),
@@ -134,8 +138,11 @@ impl Centipede {
             poses: vec![],
             alive: true,
             arena_trigger: coop::arena_trigger(map)?,
+            fake: None,
+            snap: Default::default(),
         };
         o.rebuild(map)?;
+        o.snap_walkers(&world);
         Ok(o)
     }
     fn phase(&mut self, p: Phase) {
@@ -160,6 +167,12 @@ impl Centipede {
     }
 }
 impl LevelController for Centipede {
+    fn visit_essences(&self, local: Option<usize>, emit: &mut dyn FnMut(crate::loot::Grade, Vec3, f32)) {
+        if let Some(at) = self.personal_essence(local) {
+            emit(crate::loot::Grade::Medium, at, self.saved.clock);
+        }
+    }
+
     fn id(&self) -> &'static str {
         "centipede2"
     }
@@ -213,6 +226,13 @@ impl LevelController for Centipede {
     }
     fn prepare_player(&mut self, s: &mut Stats, p: &mut Player) {
         self.alive = s.alive();
+        // Tunnel floors carry the ENV_SLIDING surface flag (bit 0x2): legs play `slide`.
+        // The slope is unwalkable, so Alice is never "grounded" on it and her ground normal
+        // reads flat: slide whenever she is travelling down it in the air.
+        let window = self.saved.phase == Phase::Slide
+            || self.saved.phase == Phase::Intro && self.saved.time >= self.slide_start();
+        p.sliding = window
+            && (p.ground_normal.z < 0.98 || !p.grounded && p.velocity.z < -40.);
         s.minimum_sanity = if self.saved.phase == Phase::Slide {
             30.
         } else {
@@ -297,6 +317,9 @@ impl LevelController for Centipede {
                     self.saved.phase != Phase::Intro || self.saved.time >= self.slide_start();
             }
         }
+    }
+    fn loot_sources(&self) -> Vec<crate::loot::Source> {
+        self.saved.battle.loot_sources()
     }
     fn scripted(&self) -> bool {
         matches!(
@@ -442,7 +465,18 @@ impl LevelController for Centipede {
     }
     fn restore(&mut self, v: &serde_json::Value, map: &Bsp) -> Result<()> {
         self.saved = state::load(v, state::Visit { returning: false })?;
-        self.rebuild(map)
+        self.fake = None;
+        self.rebuild(map)?;
+        self.snap.clear();
+        if self.scripted() {
+            let mut world = World::from_bsp(map)?;
+            world.scripted_slide = self.saved.phase == Phase::Intro && self.saved.time >= self.slide_start();
+            if world.scripted_slide {
+                self.step_fake(&world);
+            }
+            self.snap_walkers(&world);
+        }
+        Ok(())
     }
     fn upgrade(&self) -> Upgrade {
         Upgrade {

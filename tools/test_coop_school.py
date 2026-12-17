@@ -296,7 +296,7 @@ class SchoolPair(PandemoniumPair):
             self.go(goal,navigate)
             self.secure()
 
-    def passage(self,goals,after_reunion=None,speed_limit=None,partner_done=None,first_exit=None):
+    def passage(self,goals,after_reunion=None,speed_limit=None,partner_done=None,first_exit=None,jump_to=None):
         # Narrow stairs have no same-height waiting spot at each bend. Let one
         # player finish the passage and step aside before the other follows
         # exactly the same ordinary route. An authored scene may already have
@@ -311,7 +311,23 @@ class SchoolPair(PandemoniumPair):
                 for r in self.reports.values())
         def traverse(role,role_goals):
             for goal,navigate in role_goals:
-                self.set(role,goal,navigate,speed_limit=speed_limit if not navigate else None)
+                if goal == jump_to:
+                    # Settle both bodies before takeoff. Only repeat the jump
+                    # if the host never registered it from this client.
+                    self.wait(.4)
+                    index = 0 if role == 'host' else 1
+                    jumps = self.bodies()[index]['player']['jumps']
+                    def jumped():
+                        return self.bodies()[index]['player']['jumps'] > jumps
+                    for _ in range(3):
+                        tick = self.reports['host']['frame']['tick']
+                        self.set(role,goal,jump=True)
+                        self.until(lambda: jumped() or self.reports['host']['frame']['tick'] >= tick + 120)
+                        if jumped():
+                            break
+                    assert jumped(), f'{role}: no jump onto the library shelf'
+                else:
+                    self.set(role,goal,navigate,speed_limit=speed_limit if not navigate else None)
                 final_pickup = role == self.first and role_goals is goals and goal == goals[-1][0]
                 self.until(lambda:self.reached(role) or (final_pickup and completed_reunion()))
                 if final_pickup and completed_reunion():
@@ -695,11 +711,8 @@ class SchoolPair(PandemoniumPair):
         self.upper_library_route()
 
     def upper_library_route(self):
-        # Clear the west edge of the bookcase before turning toward the stairs.
-        self.legs([((-180,3500,64),False),((-180,3300,64),False),((-140,3300,64),False)])
-        self.upper_library_gap()
-        self.legs([((-464,3520,384),False),
-                   ((-464,3800,384),False),((-464,4096,384),False),((-276,4160,384),False)])
+        self.climb_library_shelf()
+        self.legs([((-464,3800,384),False),((-464,4096,384),False),((-276,4160,384),False)])
         self.lift('elevator2',(-276,4360,400),(-228,4360,400),696)
         self.legs([((-276,4160,704),False),((-212,3860,704),False),((-64,3968,704),False),
                    ((-64,3520,704),False),((-160,3520,704),False)])
@@ -708,48 +721,18 @@ class SchoolPair(PandemoniumPair):
         self.checkpoint_stop('bridge')
         self.book_bridge()
 
-    def upper_library_gap(self):
-        # The stair top and west landing are separated by open space. Use a
-        # deliberate running jump from the settled lip; a broad navigation
-        # tolerance can end at a different stair edge and plan a fall below it.
-        goal = (-16,3496,384)
-        self.wait(.5)
-        for role in (self.first,self.partner):
-            index = 0 if role == 'host' else 1
-            # Keep the waiting player below the stairs until the first has
-            # crossed. A nearby paired stop can occupy the take-off point.
-            self.set(role,(208,3300,400),navigate=True)
-            self.until(lambda:self.reached(role),40)
-            self.set(role,(208,3300,400))
-            self.secure(keep_movement=True)
-            self.until(lambda:self.reached(role),20)
-            self.wait(.4)
-            # The stair lip has no flat paired waiting slot. Approach this
-            # shared run-up only when it is this player's turn to jump.
-            self.set(role,(192,3344,400))
-            self.until(lambda:self.reached(role),20)
-            self.wait(.4)
-            jumps = self.bodies()[index]['player']['jumps']
-            self.set(role,goal,run=True,jump=True)
-            def landed():
-                p = self.bodies()[index]['player']
-                return (p['jumps'] > jumps and p['grounded'] and
-                        abs(p['feet'][2]-goal[2]) < 4 and distance(p['feet'],goal) < 45)
-            self.until(landed,15)
-            self.set(role,goal)
-            self.until(lambda: self.reached(role),10)
-            self.set(role)
-            self.wait(.5)
-            assert landed(), f'{role}: left the upper library landing'
-            if role == self.first:
-                # Continue west along the gallery before the partner lands.
-                # A generic sideways wait leaves the leader behind the second
-                # jumper, whose body then blocks the next westbound waypoint.
-                self.set(role,(-128,3504,384))
-                self.until(lambda:self.reached(role),15)
-                self.wait(.4)
-                assert abs(self.bodies()[index]['player']['feet'][2]-384) < 2
-        self.capture_pair('upper-library-gap')
+    def climb_library_shelf(self, returning=False):
+        # The tipped shelves lead out to opposite balconies. Send one player
+        # at a time so the waiting partner stays clear of the narrow ramp.
+        approach, landing, gallery = (456, 916, 900) if returning else (-40, -500, -464)
+        # Jump onto the lower lip and keep walking straight up the slope.
+        top = (landing,3300,384)
+        self.passage([((approach,3300,64),False),(top,False),
+                      ((gallery,3520,384),False)],jump_to=top)
+        for body in self.bodies():
+            player = body['player']
+            assert player['grounded'] and abs(player['feet'][2]-384) < 4, 'Missed library balcony'
+        self.capture_pair('upper-library-shelf')
 
     def book_jump(self,approach,goal,guest_braking=.30):
         # The smaller books have no side-by-side waiting space at the lip.

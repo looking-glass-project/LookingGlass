@@ -339,6 +339,15 @@ impl Realm {
             .map(|a| a.piece.target(a.id()))
             .collect()
     }
+    /// Living pieces block Alice's own movement (native BODY contents).
+    pub(super) fn cast_bodies(&self) -> Vec<Target> {
+        self.saved
+            .cast
+            .iter()
+            .filter(|a| a.piece.active && a.piece.health > 0.)
+            .map(|a| a.piece.target(a.id()))
+            .collect()
+    }
     pub(super) fn cast_hit(&mut self, mut h: Hit) -> Option<&'static str> {
         let a = self
             .saved
@@ -533,6 +542,10 @@ impl Realm {
                 }
             }
         }
+        CombatPiece::separate(
+            &mut self.saved.cast.iter_mut().map(|a| &mut a.piece).collect::<Vec<_>>(),
+            world,
+        );
         for h in hits {
             self.cast_hit(h);
         }

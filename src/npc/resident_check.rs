@@ -17,7 +17,42 @@ const CASES: &[(&str, &str)] = &[
     ("c_larva", "centipede1"),
     ("c_magmamen", "wforest"),
 ];
+fn check_mushrooms(assets: &mut Assets) -> Result<()> {
+    let mut total = 0;
+    let mut linked = 0;
+    for name in ["garden1", "garden2", "potears2", "centipede1"] {
+        let mut map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)?;
+        let world = World::from_bsp(&map)?;
+        let mut origins = std::collections::BTreeSet::new();
+        for difficulty in crate::powerups::Difficulty::ALL {
+            map.difficulty = difficulty;
+            for s in placements(&map, name, None, false) {
+                if s.model != "c_evilmushroom" || !origins.insert(s.origin.to_array().map(f32::to_bits)) {
+                    continue;
+                }
+                let Body::Plant(mut plant) = Resident::new(&s, &map, name)?.unwrap().body else {
+                    anyhow::bail!("Missing mushroom on {name}");
+                };
+                plant.settle(&world);
+                let half = vec3(6., 6., 8.) * s.scale;
+                let at = plant.feet + Vec3::Z * half.z;
+                let floor = world.sweep(at, at - Vec3::Z, half);
+                ensure!(
+                    !floor.start_solid && floor.fraction < 1. && floor.normal.z >= 0.65,
+                    "Unsupported mushroom on {name}: {:?} -> {:?}", s.origin, plant.feet
+                );
+                total += 1;
+                linked += usize::from(plant.spit_to.is_some());
+            }
+        }
+    }
+    ensure!(total == 19 && linked == 17, "Found {total} mushrooms, {linked} linked");
+    println!("PASS {total} supported mushrooms, {linked} launch targets across all difficulties");
+    Ok(())
+}
+
 pub fn check(assets: &mut Assets) -> Result<()> {
+    check_mushrooms(assets)?;
     card_check::check(assets)?;
     snark_check::check(assets)?;
     burrow_check::check(assets)?;
@@ -62,6 +97,9 @@ pub fn check(assets: &mut Assets) -> Result<()> {
                 ),
             }]);
             vec3(180., 0., 100.)
+        } else if model == "c_evilmushroom" {
+            // This fixture holds the victim still, so start within grab range.
+            vec3(70., 0., 48.)
         } else {
             vec3(180., 0., 48.)
         };
@@ -93,7 +131,7 @@ pub fn check(assets: &mut Assets) -> Result<()> {
             }
             ensure!(
                 serde_json::to_value(&p)? == serde_json::to_value(&restored)?,
-                "Resident continuation changed"
+                "{model} continuation changed at {fps} Hz"
             );
             results.push((p.position(), f.damage));
             if let Body::Insect(g) = &mut p.body {
@@ -296,7 +334,9 @@ pub async fn native(assets: &mut Assets, mode: &str) -> Result<()> {
         let eye = (0..32)
             .map(|i| {
                 let a = i as f32 * std::f32::consts::TAU / 32.;
-                target + vec3(a.cos() * radius, a.sin() * radius, 24.)
+                // Magma Men stand in lava pits: look down from above the surface.
+                let lift = if family == crate::magma::MODEL { 110. } else { 24. };
+                target + vec3(a.cos() * radius, a.sin() * radius, lift)
             })
             .find(|p| {
                 let t = scene.world.sweep(target, *p, Vec3::splat(2.));
@@ -733,12 +773,11 @@ pub async fn native(assets: &mut Assets, mode: &str) -> Result<()> {
                 Body::Magma(g) => {
                     use crate::magma::Phase;
                     g.yaw = yaw;
-                    g.form = match pose {
+                    g.set_form(match pose {
                         "rock" | "rock-attack" | "rock-death" | "bash" => 2,
                         "cooling" => 1,
                         _ => 0,
-                    };
-                    g.cooling = g.form as f32 * 6.;
+                    });
                     g.set(match pose {
                         "attack" => Phase::Punch,
                         "rock-attack" => Phase::Rock,
@@ -750,6 +789,7 @@ pub async fn native(assets: &mut Assets, mode: &str) -> Result<()> {
                     });
                     g.health = if g.phase == Phase::Dead { 0. } else { 200. };
                     g.frozen = pose == "ice";
+                    g.update_wade(&scene.world);
                     g.time = if pose == "retired" { 20. } else { 0.4 };
                     if pose == "projectile" {
                         g.shots.push(crate::snark::Shot {

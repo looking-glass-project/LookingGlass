@@ -346,6 +346,17 @@ impl Queen {
     }
 }
 impl LevelController for Queen {
+    fn visit_essences(&self, local: Option<usize>, emit: &mut dyn FnMut(crate::loot::Grade, Vec3, f32)) {
+        if let Some(at) = self.personal_essence(local) {
+            let grade = if self.saved.phase == Phase::Queen1 {
+                crate::loot::Grade::Medium
+            } else {
+                crate::loot::Grade::Large
+            };
+            emit(grade, at.translation, self.saved.clock);
+        }
+    }
+
     fn id(&self) -> &'static str {
         "qlair"
     }

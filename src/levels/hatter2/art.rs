@@ -141,20 +141,9 @@ impl LevelArt for Art {
                 true,
             );
         }
-        if let Some(at) = o.visible_essence(self.local_player) {
-            self.essence
-                .draw(crate::loot::Grade::Medium, at, atm, camera, s.clock);
-        }
-        for (at, age) in &o.visible_drops(self.local_player) {
-            let grade = if *age < 10. {
-                crate::loot::Grade::Large
-            } else if *age < 30. {
-                crate::loot::Grade::Medium
-            } else {
-                crate::loot::Grade::Small
-            };
-            self.essence.draw(grade, *at, atm, camera, s.clock);
-        }
+        o.visit_essences(self.local_player, &mut |grade, at, clock| {
+            self.essence.draw(grade, at, atm, camera, clock);
+        });
         for shot in &s.boss.shots {
             if shot.ended.is_none() {
                 let prop = if shot.syringe {

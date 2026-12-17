@@ -192,11 +192,20 @@ fn heart_seeking_is_bounded_and_does_not_retarget_missing_demon() {
         age: 0.,
         victim: crate::dice::ALICE,
     });
-    g.projectiles(&floor(), vec3(200., 200., 48.), &mut Feedback::default());
-    assert!(g.shots[0].direction.y > 0. && g.shots[0].direction.y < 0.018);
+    let world = floor();
+    let eye = vec3(200., 200., 48.);
+    for _ in 0..11 {
+        g.projectiles(&world, eye, &mut Feedback::default());
+        assert_eq!(g.shots[0].direction, Vec3::X);
+    }
+    g.projectiles(&world, eye, &mut Feedback::default());
+    let v = g.shots[0].direction;
+    assert!((v.y.atan2(v.x).to_degrees() - 7.).abs() < 0.001);
     g.shots[0].victim = crate::dice::SUMMON;
     let direction = g.shots[0].direction;
-    g.projectiles(&floor(), vec3(-200., -200., 48.), &mut Feedback::default());
+    for _ in 0..13 {
+        g.projectiles(&world, vec3(-200., -200., 48.), &mut Feedback::default());
+    }
     assert_eq!(g.shots[0].direction, direction);
 }
 #[test]

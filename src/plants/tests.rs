@@ -126,7 +126,7 @@ fn mushroom_pull_stops_for_cover_distance_notarget_and_death() {
         let mut p = plant(Kind::Mushroom);
         p.set(Phase::Suck);
         let eye = vec3(250., 0., 48.);
-        assert!(run(&mut p, &floor(), eye, 1).impulse.x < 0.);
+        assert!(run(&mut p, &floor(), eye, 1).pull.x < 0.);
         let wall = World::fixture(&[(vec3(100., -1000., -100.), vec3(110., 1000., 1000.))]);
         match stop {
             0 => {}
@@ -143,21 +143,62 @@ fn mushroom_pull_stops_for_cover_distance_notarget_and_death() {
             if stop == 3 { vec3(500., 0., 48.) } else { eye },
             1,
         );
-        assert_eq!(f.impulse, Vec3::ZERO);
+        assert_eq!(f.pull, Vec3::ZERO);
     }
 }
 #[test]
-fn mushroom_digest_is_bounded_interruptible_and_does_not_lock_player() {
+fn mushroom_can_choose_either_attack_at_medium_range() {
+    for (seed, expected) in [(0, Phase::Suck), (1000, Phase::Spit)] {
+        let mut p = Plant::new(Kind::Mushroom, Vec3::Z * 0.1, 0., 1., seed);
+        p.set(Phase::Ready);
+        run(&mut p, &floor(), vec3(180., 0., 48.), 185);
+        assert_eq!(p.phase, expected);
+    }
+}
+#[test]
+fn mushroom_stem_reaches_the_lower_floor_beside_a_ledge() {
+    let world = World::fixture(&[
+        (vec3(-200., -200., -20.), vec3(200., 200., 0.)),
+        (vec3(12., -100., 0.), vec3(80., 100., 32.)),
+    ]);
+    let mut p = plant(Kind::Mushroom);
+    p.feet.z = 64.;
+    p.settle(&world);
+    assert!((p.feet.z - crate::collision::SKIN).abs() < 0.001);
+    p.set(Phase::Suck);
+    assert_eq!(run(&mut p, &world, vec3(0., 0., 600.), 1).pull, Vec3::ZERO);
+    assert_eq!(p.phase, Phase::Ready);
+}
+#[test]
+fn mushroom_spit_trajectory_reaches_the_linked_destination() {
+    let mut p = plant(Kind::Mushroom);
+    p.set(Phase::Grab);
+    let goal = vec3(210., 280., 80.);
+    p.spit_to = Some(goal);
+    let f = run(&mut p, &floor(), vec3(60., 0., 48.), 470);
+    let (start, velocity) = f.launch.unwrap();
+    // 350 horizontal units at 350 units/sec.
+    let end = start + velocity - Vec3::Z * (0.5 * crate::movement::GRAVITY);
+    assert!(end.distance(goal) < 0.001);
+    assert_eq!(f.damage, 24.);
+}
+#[test]
+fn mushroom_digest_swallows_then_spits_for_24() {
     let mut p = plant(Kind::Mushroom);
     p.set(Phase::Digest);
-    let f = run(&mut p, &floor(), vec3(80., 0., 48.), 181);
-    assert_eq!(f.damage, 15.);
+    p.swallowed = true;
+    let held = run(&mut p, &floor(), vec3(80., 0., 48.), 200);
+    assert!(held.swallow.is_some() && held.launch.is_none() && held.damage == 0.);
+    let f = run(&mut p, &floor(), vec3(80., 0., 48.), 80);
+    assert_eq!(f.damage, 24.);
+    let (_, v) = f.launch.unwrap();
+    assert!((v.truncate().length() - 350.).abs() < 1. && v.z > 0.);
     assert_eq!(p.phase, Phase::Release);
-    assert!(f.impulse.x > 0.);
-    p.set(Phase::Digest);
-    p.hit(hit(30., DamageKind::Knife));
-    assert_eq!(p.phase, Phase::Pain);
-    assert_eq!(run(&mut p, &floor(), vec3(80., 0., 48.), 100).damage, 0.);
+    let mut restored: Plant = serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+    let next = run(&mut restored, &floor(), vec3(80., 0., 48.), 2);
+    assert_eq!(next.damage, 0.);
+    assert!(next.launch.is_none() && next.swallow.is_none());
+    assert_eq!(restored.phase, Phase::Release);
 }
 #[test]
 fn demon_can_draw_plant_aggro_and_receive_damage() {

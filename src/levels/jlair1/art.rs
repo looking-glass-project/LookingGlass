@@ -158,13 +158,9 @@ impl LevelArt for Art {
         bright: bool,
     ) {
         let o = l.downcast_ref::<Curiosity>().unwrap();
-        if o.saved.essence_live {
-            for (i, at) in o.essence.iter().enumerate() {
-                if o.essence_visible(i, self.local) {
-                    self.essence.draw(crate::loot::Grade::Small, *at, atm, camera, crate::render_fx::time());
-                }
-            }
-        }
+        o.visit_essences(self.local, &mut |grade, at, clock| {
+            self.essence.draw(grade, at, atm, camera, clock);
+        });
         let Some(s) = &o.saved.scene else {
             return;
         };

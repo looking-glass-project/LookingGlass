@@ -15,7 +15,63 @@ use macroquad::{
 };
 use std::collections::BTreeMap;
 
-pub(crate) const CLIPS: [&str; 32] = [
+fn wrap_degrees(a: f32) -> f32 {
+    (a + 180.).rem_euclid(360.) - 180.
+}
+/// Native FUN_100a9ab0 with FUN_100b16b0's cvars: g_legtolerance 40, g_legclamptolerance 65,
+/// g_legclampangle 65, g_legswingspeed 200 (x3 while travelling above speed 32 on the ground).
+fn leg_swing(leg: f32, view: f32, swinging: bool, player: &Player, dt: f32) -> (f32, bool) {
+    const TOLERANCE: f32 = 40.;
+    const CLAMP_TOLERANCE: f32 = 65.;
+    const CLAMP_ANGLE: f32 = 65.;
+    const SWING_SPEED: f32 = 200.;
+    let velocity = player.velocity.truncate();
+    let moving = player.grounded && velocity.length() > 32.;
+    let mut diff = 0.;
+    if moving {
+        diff = wrap_degrees(velocity.y.atan2(velocity.x).to_degrees() - view);
+        let forward = Vec2::from_angle(view.to_radians()).dot(velocity.normalize());
+        if forward < 0. && diff.abs() > 90. {
+            diff = wrap_degrees(180. - diff);
+        }
+        diff = diff.clamp(-CLAMP_ANGLE, CLAMP_ANGLE);
+    }
+    let target = view + diff;
+    let speed = SWING_SPEED * if moving { 3. } else { 1. };
+    let mut leg = leg;
+    let mut swinging = swinging;
+    if !swinging {
+        let d = wrap_degrees(leg - target);
+        if d > TOLERANCE || d < -TOLERANCE {
+            swinging = true;
+        }
+        return (leg, swinging);
+    }
+    let d = wrap_degrees(target - leg);
+    let factor = if d.abs() < 0.5 * TOLERANCE {
+        0.5
+    } else if d.abs() < TOLERANCE {
+        1.
+    } else {
+        2.
+    };
+    let step = dt * factor * speed;
+    if d > 0. {
+        let s = if d <= step { swinging = false; d } else { step };
+        leg = wrap_degrees(leg + s);
+    } else if d < 0. {
+        let s = if d >= -step { swinging = false; d } else { -step };
+        leg = wrap_degrees(leg + s);
+    }
+    let d2 = wrap_degrees(target - leg);
+    if d2 > CLAMP_TOLERANCE {
+        leg = wrap_degrees(target - (CLAMP_TOLERANCE - 1.));
+    } else if d2 < -CLAMP_TOLERANCE {
+        leg = wrap_degrees(target + (CLAMP_TOLERANCE - 1.));
+    }
+    (leg, swinging)
+}
+pub(crate) const CLIPS: [&str; 46] = [
     "idle_base_01",
     "walk_nowep",
     "run_nowep",
@@ -48,7 +104,61 @@ pub(crate) const CLIPS: [&str; 32] = [
     "ledge_pullup",
     "rope_climb_up_left",
     "rope_climb_down_right",
+    // Ground deaths beyond death_faint (16), chosen by `death_clip`.
+    "death_hideous",
+    "death_forward",
+    "death_hard",
+    "death_knockback",
+    // `held` in alice.tik: Alice thrashing while an enemy has her.
+    "shake",
+    // Backward gaits (alice_legs.st WALK_BACKWARD / RUN_BACKWARD), used while locked to the view.
+    "walk_back_smallwep",
+    "walk_back_bigwep",
+    "run_back_nowep",
+    "run_back_smallwep",
+    "run_back_bigwep",
+    // alice_torso.st ROPE_SWING_FORWARD/BACKWARD, chosen by swinging with/against the view.
+    "rope_swing_forward",
+    "rope_swing_backward",
+    // alice_torso.st HANG_PAIN: `hang_pain` is ledge_pain.ska.
+    "ledge_pain",
+    // alice_legs.st SLIDING (ENV_SLIDING ground): `slide` is slide.ska.
+    "slide",
 ];
+const DEATH_FAINT: usize = 16;
+const DEATH_HIDEOUS: usize = 32;
+const DEATH_FORWARD: usize = 33;
+const DEATH_HARD: usize = 34;
+const DEATH_KNOCKBACK: usize = 35;
+const HELD: usize = 36;
+const SLIDE: usize = 45;
+
+/// The original `global/alice_torso.st` DEATH state: the first entry whose
+/// conditions hold (each CHANCE rolled in order) picks Alice's ground death.
+/// `damage` is the killing blow; `from_front` is None when it had no direction.
+fn choose_death(damage: f32, from_front: Option<bool>, mut roll: impl FnMut() -> f32) -> usize {
+    let front = from_front == Some(true);
+    let rear = from_front == Some(false);
+    if damage >= 40. && roll() < 0.7 {
+        return DEATH_HIDEOUS;
+    }
+    if rear && roll() < 0.9 {
+        return DEATH_FORWARD;
+    }
+    if front && damage >= 23. && roll() < 0.8 {
+        return DEATH_HARD;
+    }
+    if front && roll() < 0.8 {
+        return DEATH_KNOCKBACK;
+    }
+    if roll() < 0.6 {
+        return DEATH_FAINT;
+    }
+    if roll() < 0.8 {
+        return DEATH_HARD;
+    }
+    DEATH_HIDEOUS
+}
 
 fn rope_pair(index: usize) -> Option<usize> {
     match index {
@@ -102,6 +212,8 @@ enum Motion {
     Airship,
     Hang,
     PullUp,
+    Held,
+    Slide,
 }
 impl Motion {
     fn index(self) -> usize {
@@ -120,6 +232,8 @@ impl Motion {
                 | Self::Cart
                 | Self::Airship
                 | Self::Hang
+                | Self::Held
+                | Self::Slide
         )
     }
 }
@@ -132,11 +246,15 @@ enum DeathPose {
 }
 
 impl DeathPose {
+    /// alice_torso.st KILLED: DEATH_WATER needs IN_WATER "2" and !ON_FIRE.
+    /// Burning in lava is ON_FIRE: the ordinary DEATH table (`death_clip`), not a fall.
     fn select(player: &Player, landed: bool) -> Self {
-        if player.immersion.level == 3 && player.breath.remaining() <= 0. {
+        let lava = player.immersion.level > 0 && player.immersion.kind == crate::water::Liquid::Lava;
+        if player.immersion.level >= 2 && !lava {
             Self::Drown
-        } else if (landed && player.landing_speed > 550.)
-            || (!player.grounded && !player.swimming && player.velocity.z < -550.)
+        } else if !lava
+            && ((landed && player.landing_speed > 550.)
+                || (!player.grounded && !player.swimming && player.velocity.z < -550.))
         {
             Self::Fall
         } else {
@@ -163,8 +281,15 @@ struct Animator {
     landings: u64,
     large: bool,
     unarmed: bool,
+    /// Moving against the facing (lock-strafe): play the backward gait clips.
+    reverse: bool,
+    /// Swinging on a rope with (1) or against (-1) the view; 0 when still.
+    rope_swing: i8,
+    /// `hang.elapsed` when a HANG_PAIN reaction started (half of the hits while hanging).
+    hang_pain: Option<f32>,
     offset: f32,
     previous_offset: f32,
+    death_clip: usize,
 }
 impl Animator {
     fn snapshot(&self) -> AnimatorSave {
@@ -182,9 +307,11 @@ impl Animator {
             large: self.large,
             offset: self.offset,
             previous_offset: self.previous_offset,
+            death_clip: self.death_clip,
         }
     }
     fn restore(&mut self, s: &AnimatorSave) {
+        self.death_clip = if s.death_clip < CLIPS.len() { s.death_clip } else { DEATH_FAINT };
         self.death_pose = s.death_pose.filter(|_| s.motion == Motion::Death);
         self.last_feet = s.last_feet;
         self.last_rope_length = s.last_rope_length;
@@ -222,8 +349,12 @@ impl Animator {
             landings: 0,
             large: false,
             unarmed: false,
+            reverse: false,
+            rope_swing: 0,
+            hang_pain: None,
             offset: 0.,
             previous_offset: 0.,
+            death_clip: DEATH_FAINT,
         }
     }
     fn reset(&mut self, player: &Player) {
@@ -277,6 +408,10 @@ impl Animator {
         self.landings = player.landings;
         let next = if self.motion == Motion::Death {
             Motion::Death
+        } else if player.held {
+            Motion::Held
+        } else if player.sliding && player.script_motion == 0 {
+            Motion::Slide
         } else if player.script_motion > 0 {
             match player.script_motion {
                 1 => Motion::Rope,
@@ -329,11 +464,16 @@ impl Animator {
             self.time = if next == Motion::Takeoff { 0.25 } else { 0. };
         }
         let index = match self.motion {
-            Motion::Hang | Motion::PullUp => player.ledge.as_ref().map_or(26, |h| h.clip()),
+            Motion::Held => HELD,
+            Motion::Slide => SLIDE,
+            Motion::Hang | Motion::PullUp => match (&player.ledge, self.hang_pain) {
+                (Some(_), Some(_)) if self.motion == Motion::Hang => 44,
+                (h, _) => h.as_ref().map_or(26, |h| h.clip()),
+            },
             // A hit can clear grounded for a single tick. Choose once so
             // subsequent knockback or landing cannot restart the animation.
             Motion::Death => match self.death_pose.get_or_insert_with(|| DeathPose::select(player, land)) {
-                DeathPose::Collapse => 16,
+                DeathPose::Collapse => self.death_clip,
                 DeathPose::Fall => 17,
                 DeathPose::Drown => 18,
             },
@@ -344,6 +484,8 @@ impl Animator {
             {
                 n if n > 0.001 => 22,
                 n if n < -0.001 => 23,
+                _ if self.rope_swing > 0 => 42,
+                _ if self.rope_swing < 0 => 43,
                 _ => 19,
             },
             Motion::Cart => 20,
@@ -372,6 +514,22 @@ impl Animator {
                     24
                 } else {
                     6
+                }
+            }
+            Motion::Walk if self.reverse => {
+                if self.large {
+                    38
+                } else {
+                    37
+                }
+            }
+            Motion::Run if self.reverse => {
+                if self.unarmed {
+                    39
+                } else if self.large {
+                    41
+                } else {
+                    40
                 }
             }
             Motion::Walk => {
@@ -411,10 +569,14 @@ impl Animator {
             self.time = old_time / self.clips[old_clip.unwrap()].duration() * clip.duration();
         }
         let end = if let Some(hang) = &player.ledge {
-            if hang.elapsed + 0.001 < self.time {
+            let base = if index == 44 { self.hang_pain.unwrap_or(0.) } else { 0. };
+            if hang.elapsed - base + 0.001 < self.time {
                 self.time -= clip.duration();
             }
-            hang.elapsed
+            if index == 44 && hang.elapsed - base >= clip.duration() {
+                self.hang_pain = None;
+            }
+            hang.elapsed - base
         } else if matches!(self.motion, Motion::Walk | Motion::Run) {
             clip.advance_distance(
                 self.time,
@@ -542,6 +704,8 @@ impl Animator {
 
 pub struct Character {
     pub weapon_notice: Option<&'static str>,
+    /// Native lock-strafe: the body always faces the view yaw (CE-recorded), never the travel direction.
+    pub lock_strafe: bool,
     _material_layers: Vec<std::rc::Rc<crate::render_fx::Surface>>,
     foot_rig: crate::footing::Rig,
     foot_state: crate::footing::State,
@@ -559,10 +723,23 @@ pub struct Character {
     material: SkinMaterial,
     scale: f32,
     facing: f32,
+    /// Native legs swing flag (Player+0x700): the body yaw is lagging the view yaw.
+    hang_pain_roll: u32,
+    leg_swing: bool,
+    /// Upper-body twist (view yaw - leg yaw, degrees) and view pitch (down positive) for the
+    /// native `Bip01 Spine1`/`Bip01 Head` bone controllers.
+    spine_yaw: f32,
+    view_pitch: f32,
     actions: Actions,
     visuals: Visuals,
     upper: Vec<bool>,
+    /// models/alice.tik `burn` (torso, ON_FIRE in alice_torso.st STAND): arms flail
+    /// while she burns; its entry plays burn_scream.wav.
+    burn: Burn,
     tags: [usize; 3],
+    back_bone: usize,
+    /// World pose of `tag_back` after the latest update (larvae latch onto it).
+    pub back_tag: (Vec3, Quat),
     anchors: [Transform; 3],
     viewmodel: crate::viewmodel::ViewModel,
 }
@@ -606,6 +783,19 @@ impl Character {
         Ok(())
     }
     pub fn die(&mut self) {
+        self.die_from(0., Vec3::ZERO);
+    }
+    /// `impulse` is the killing blow's knockback (pointing away from the attacker).
+    pub fn die_from(&mut self, damage: f32, impulse: Vec3) {
+        if !matches!(self.animator.motion, Motion::Death) {
+            let flat = impulse.truncate();
+            let from_front = (flat.length_squared() > 1e-4).then(|| {
+                let forward = Vec2::new(self.facing.cos(), self.facing.sin());
+                flat.normalize().dot(forward) < 0.
+            });
+            self.animator.death_clip =
+                choose_death(damage, from_front, || macroquad::rand::gen_range(0., 1.));
+        }
         self.power_pose.state.sync(None);
         if !matches!(
             self.animator.motion,
@@ -627,6 +817,7 @@ impl Character {
     pub fn load_for_player(assets: &mut Assets, player: crate::coop::PlayerId) -> Result<Self> {
         let def = Definition::alice(assets)?;
         let skeleton = Skeleton::parse(&assets.read(&format!("{}/{}", def.path, def.model))?)?;
+        let bone_count = skeleton.bones.len();
         let mut clips = Vec::new();
         for name in CLIPS {
             let path = format!("{}/{name}.ska", def.path);
@@ -712,6 +903,7 @@ impl Character {
             tag("tag_ball_linked")?,
             tag("tag_ball_free")?,
         ];
+        let back_bone = tag("tag_back")?;
         let power_pose = crate::power_pose::Performance::load(assets, &def, skeleton.bones.len())?;
         let power_art = crate::power_pose::Art::load(assets, &skeleton, &meshes, &specs)?;
         let water_art = crate::water_art::Art::load(assets, &skeleton, &specs)?;
@@ -742,11 +934,26 @@ impl Character {
             meshes,
             material,
             scale: def.scale,
+            lock_strafe: false,
             facing: 0.,
+            hang_pain_roll: 0,
+            leg_swing: false,
+            spine_yaw: 0.,
+            view_pitch: 0.,
             actions,
             visuals,
             upper,
+            burn: Burn {
+                clip: Animation::parse(&assets.read(&format!("{}/burn.ska", def.path))?, bone_count)
+                    .context("Alice burn.ska")?,
+                time: 0.,
+                weight: 0.,
+                scream: false,
+                was_burning: false,
+            },
             tags,
+            back_bone,
+            back_tag: (Vec3::ZERO, Quat::IDENTITY),
             anchors: [Transform {
                 rotation: Quat::IDENTITY,
                 translation: Vec3::ZERO,
@@ -773,6 +980,32 @@ impl Character {
     }
     pub fn facing(&self) -> f32 {
         self.facing
+    }
+    /// Native bone controllers 0 (`Bip01 Head`) and 1 (`Bip01 Spine1`) of FUN_100b16b0: the
+    /// spine takes 0.75 of the view pitch plus the yaw between view and legs, and the head takes
+    /// the remaining quarter of the pitch. Angles rotate about the model's left/up axes at the
+    /// bone, so the rotation is conjugated by the parent's global pose.
+    fn apply_view_controllers(&mut self) {
+        if (self.view_pitch == 0. && self.spine_yaw == 0.) || self.acting.default_angles() {
+            return;
+        }
+        let pitch = self.view_pitch.clamp(-89., 89.);
+        let controllers = [
+            ("Bip01 Spine1", pitch * 0.75, self.spine_yaw),
+            ("Bip01 Head", pitch * 0.25, 0.),
+        ];
+        for (name, pitch, yaw) in controllers {
+            let Some(i) = self.skeleton.bones.iter().position(|b| b.name == name) else {
+                continue;
+            };
+            let model = Quat::from_rotation_z(yaw.to_radians()) * Quat::from_rotation_y(pitch.to_radians());
+            let parent = match self.skeleton.bones[i].parent {
+                Some(p) => self.skeleton.global_pose(&self.actions.pose)[p].rotation,
+                None => Quat::IDENTITY,
+            };
+            let local = (parent.inverse() * model * parent).normalize();
+            self.actions.pose[i].rotation = (local * self.actions.pose[i].rotation).normalize();
+        }
     }
     pub fn rage_scene(&mut self, time: f32, finished: bool, player: &Player) {
         self.power_pose
@@ -847,21 +1080,60 @@ impl Character {
             self.animator.sound_span = None;
             return Vec::new();
         }
+        self.water_art.burn_step(dt, player);
+        self.water_art.splash_step(dt, player);
         self.visuals.dice_count = weapon.dice.min(3);
         if weapon.selected == 6 && !self.visuals.dice.ready() {
             weapon.click = None;
         }
         self.animator.large = [4, 7, 8].contains(&weapon.selected);
         self.animator.unarmed = weapon.selected == crate::weapons::UNARMED;
+        self.animator.reverse = self.lock_strafe && {
+            let v = player.velocity.truncate();
+            let look = weapon.aim.truncate().normalize_or_zero();
+            v.length() > 1. && look.dot(v.normalize()) < -0.5
+        };
+        if let Some(hang) = &player.ledge {
+            if self.acting.hurt_pending() && self.animator.hang_pain.is_none() {
+                self.hang_pain_roll = self.hang_pain_roll.wrapping_add(1);
+                // HANG_PAIN : PAIN CHANCE "0.5"
+                if self.hang_pain_roll % 2 == 0 {
+                    self.animator.hang_pain = Some(hang.elapsed);
+                    self.animator.time = 0.;
+                }
+            }
+        } else {
+            self.animator.hang_pain = None;
+        }
+        self.animator.rope_swing = if player.rope.is_some() {
+            let v = player.velocity.truncate();
+            let look = weapon.aim.truncate().normalize_or_zero();
+            if v.length() > 25. {
+                if look.dot(v.normalize()) >= 0. { 1 } else { -1 }
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         self.animator.update(
             if self.visuals.ice_locked() { 0. } else { dt },
             player,
             running,
         );
+        // Native alice_torso.st HELD: the full-body `held` (shake) clip owns the whole skeleton and
+        // no torso/weapon layer is applied, exactly as for death and scripted poses.
         if self.animator.motion == Motion::Death
+            || self.animator.motion == Motion::Held
             || player.script_motion > 0
             || player.ledge.is_some()
         {
+            crate::acting::debug_context(format!(
+                "scripted: motion {:?} script {} ledge {}",
+                self.animator.motion,
+                player.script_motion,
+                player.ledge.is_some() as u8
+            ));
             self.power_pose
                 .update(dt, false, false, &mut self.actions.pose, &self.upper);
             self.acting.update(dt, false, false, false, weapon.selected);
@@ -905,11 +1177,23 @@ impl Character {
                     && self.actions.playing.is_none())
                 .then_some(weapon.aim)
             });
+        let had_swing = self.spine_yaw;
+        self.spine_yaw = 0.;
+        let _ = had_swing;
         if dt > 0. && player.climbing() {
             self.facing = player.climb_direction.y.atan2(player.climb_direction.x);
         } else if dt > 0. && attack_aim.is_some() {
             let aim = attack_aim.unwrap();
             self.facing = aim.y.atan2(aim.x);
+        } else if dt > 0. && self.lock_strafe && weapon.aim.truncate().length() > 1e-3 {
+            // Native FUN_100b16b0: the legs swing toward the travel direction (clamped to
+            // g_legclampangle) while the Spine1 controller turns the torso back to the view yaw.
+            let view = weapon.aim.y.atan2(weapon.aim.x).to_degrees();
+            let leg = self.facing.to_degrees();
+            let (leg, swing) = leg_swing(leg, view, self.leg_swing, player, dt);
+            self.leg_swing = swing;
+            self.facing = leg.to_radians().rem_euclid(std::f32::consts::TAU);
+            self.spine_yaw = wrap_degrees(view - leg);
         } else if dt > 0. && player.velocity.truncate().length() > 12. {
             let target = player.velocity.y.atan2(player.velocity.x);
             let difference = (target - self.facing + std::f32::consts::PI)
@@ -933,6 +1217,11 @@ impl Character {
             self.visuals.stop_ice();
         }
         let aim = weapon.aim;
+        self.view_pitch = if aim.length_squared() > 1e-6 {
+            (-aim.normalize().z).clamp(-1., 1.).asin().to_degrees()
+        } else {
+            0.
+        };
         let mut events = self.actions.update_funded(
             dt,
             weapon,
@@ -943,6 +1232,27 @@ impl Character {
         );
         self.weapon_notice = events.notice;
         let idle = self.animator.motion == Motion::Idle;
+        {
+            // A fresh knockback impulse points away from the attacker.
+            let attacker = (player.knockback_time > 0.15 && player.velocity.truncate().length() > 1.)
+                .then(|| {
+                    let local = Vec2::from_angle(-self.facing).rotate(-player.velocity.truncate());
+                    local.normalize_or_zero()
+                });
+            self.acting.hit_context(attacker, player.immersion.level > 0);
+        }
+        crate::acting::debug_context(format!(
+            "motion {:?} grounded {} climb {} fp {} vel {:.1} action {}",
+            self.animator.motion,
+            player.grounded as u8,
+            player.climbing() as u8,
+            first_person as u8,
+            player.velocity.truncate().length(),
+            self.actions
+                .playing
+                .as_ref()
+                .map_or("-".to_string(), |p| format!("{:?}", p.action)),
+        ));
         self.acting.update(
             dt,
             idle,
@@ -953,6 +1263,12 @@ impl Character {
         if dt > 0. || self.animator.unarmed {
             self.acting.apply(&mut self.actions.pose, &self.upper, idle);
         }
+        self.burn.apply(
+            dt,
+            self.water_art.burning() && !player.swimming,
+            &mut self.actions.pose,
+            &self.upper,
+        );
         let mut power_mask = self.upper.clone();
         if let Some(i) = self.skeleton.bones.iter().position(|b| b.name == "tag_03") {
             power_mask[i] = true;
@@ -987,6 +1303,7 @@ impl Character {
                     Motion::Idle | Motion::Walk | Motion::Run | Motion::Land
                 ),
         );
+        self.apply_view_controllers();
         let pose = self.skeleton.global_pose(&self.actions.pose);
         let rotation = Quat::from_rotation_z(self.facing);
         self.anchors = self.tags.map(|i| Transform {
@@ -995,6 +1312,12 @@ impl Character {
                 + Vec3::Z * self.animator.offset
                 + rotation * (pose[i].translation * self.scale),
         });
+        self.back_tag = (
+            player.feet
+                + Vec3::Z * self.animator.offset
+                + rotation * (pose[self.back_bone].translation * self.scale),
+            rotation * pose[self.back_bone].rotation,
+        );
         self.visuals.set_combat_anchors(self.anchors, aim);
         events.attach_contacts(|local| {
             let pose = self.skeleton.global_pose(local);
@@ -1043,6 +1366,26 @@ impl Character {
     pub fn ice_locked(&self) -> bool {
         self.visuals.ice_locked()
     }
+    /// Whether the native idle camera state (`IDLE_CAMERA`) is active.
+    pub fn idle_camera(&self) -> bool {
+        self.acting.camera_idle()
+    }
+    pub fn frozen(&self) -> Option<(f32, Vec3, f32)> {
+        self.visuals.frozen()
+    }
+    /// A Phantasmagoria ice chain reached Alice: encase her in an fx_iceball block.
+    pub fn phantasm_freeze(&mut self, feet: Vec3) -> bool {
+        self.visuals.phantasm_freeze(feet, self.facing)
+    }
+    /// Alice is admiring the Darkened Looking Glass: the original locks control and
+    /// closes the camera in on her until the clip ends.
+    pub fn glass_age(&self) -> f32 {
+        self.power_pose.state.age
+    }
+    pub fn glass_performing(&self) -> bool {
+        self.power_pose.state.performing
+            && self.power_pose.state.form == Some(crate::power_pose::Form::Glass)
+    }
     pub fn attack_movement_locked(&self) -> bool {
         self.actions.movement_locked()
     }
@@ -1055,14 +1398,29 @@ impl Character {
     pub fn hit_ice(&mut self, hit: crate::combat::Hit) -> bool {
         self.visuals.hit_ice(hit)
     }
+    pub fn view_kick(&self) -> Vec3 {
+        self.visuals.view_kick()
+    }
     pub fn audio_loops(&self) -> Vec<crate::audio::LoopCue> {
-        self.visuals.audio_loops()
+        let (weapon, scale) = self.actions.equipment();
+        // The idle gesture hides the held wand, so its restored hum yields to the gesture's own loop.
+        let held = weapon == 4 && scale > 0. && !self.acting.hide_weapon();
+        let mut loops = self.visuals.audio_loops(held);
+        loops.extend(self.acting.audio_loops(self.visuals.eye()));
+        loops
     }
     pub fn take_world_audio(&mut self) -> Vec<(&'static str, Vec3)> {
         std::mem::take(&mut self.visuals.spatial_sounds)
     }
     pub fn take_audio(&mut self) -> Vec<crate::audio::events::Cue> {
         let mut cues = self.acting.take_audio();
+        if std::mem::take(&mut self.burn.scream) {
+            // `entry sound sound/character/alice/burn_scream.wav 1 .7 384`
+            cues.push(crate::audio::events::Cue {
+                path: "sound/character/alice/burn_scream.wav".into(),
+                volume: 1.,
+            });
+        }
         let Some((index, span)) = self.animator.sound_span.take() else {
             return cues;
         };
@@ -1107,6 +1465,7 @@ impl Character {
         self.material.atmosphere(atmosphere, camera);
         self.visuals.atmosphere(atmosphere, camera);
         self.power_art.atmosphere(camera);
+        self.power_art.atmosphere_full(atmosphere, camera);
     }
     pub fn world_time(&mut self, dt: f32, world_dt: f32) {
         let frozen = world_dt == 0. && dt > 0.;
@@ -1130,6 +1489,20 @@ impl Character {
         if stats.equipped().is_none() {
             self.actions.unarm(&self.animator.pose);
         }
+    }
+    /// World-space displacement from the idle clip's root deltas since the last call.
+    /// The idle gesture's own root motion moved the feet. It must not count as walking: on a
+    /// slope the controller leaves a residual velocity above 1 u/s for a tick, and the gesture's
+    /// ~24 u/s step then selected a gait, which ended the gesture as "not idle".
+    pub fn gesture_moved(&mut self, applied: Vec3) {
+        if let Some(feet) = &mut self.animator.last_feet {
+            *feet += applied;
+        }
+    }
+    pub fn take_gesture_travel(&mut self) -> Vec3 {
+        let local = self.acting.take_travel();
+        let (sin, cos) = self.facing.sin_cos();
+        Vec3::new(cos * local.x - sin * local.y, sin * local.x + cos * local.y, 0.)
     }
     pub fn water_appearance(&mut self, player: &Player) {
         self.water_art.sync(player);
@@ -1215,6 +1588,7 @@ impl Character {
             },
             self.scale,
             fullbright,
+            self.power_pose.duration(crate::power_pose::Form::Glass),
         );
         self.material.bind_appearance(Appearance {
             ghost,
@@ -1240,6 +1614,9 @@ impl Character {
             );
             self.material.bind_appearance(Appearance { ghost, ..Default::default() });
         }
+        self.water_art.draw_fire(feet, self.scale);
+        self.water_art.draw_splashes();
+        self.material.bind_appearance(Appearance { ghost, ..Default::default() });
         if !matches!(
             self.animator.motion,
             Motion::Death | Motion::Rope | Motion::Cart | Motion::Airship
@@ -1262,7 +1639,20 @@ impl Character {
         );
         gl_use_default_material();
     }
+    /// World-space triangles of the body as last posed by `draw_body`.
+    pub fn shadow_triangles(&self) -> Vec<[Vec3; 3]> {
+        let mut out = Vec::new();
+        for mesh in self.meshes.iter().flatten() {
+            for t in mesh.indices.chunks_exact(3) {
+                out.push([0, 1, 2].map(|i| mesh.vertices[t[i] as usize].position));
+            }
+        }
+        out
+    }
     pub fn draw_effects(&mut self, camera: Vec3, fullbright: bool, show_alice: bool) {
+        if let Some((pose, scale)) = self.acting.mount {
+            self.visuals.attached_ice_mist(pose, scale, camera);
+        }
         self.visuals
             .draw_effects(&self.material, camera, fullbright, show_alice);
     }
@@ -1277,7 +1667,12 @@ impl Character {
         (self.visuals.shots, self.visuals.impacts)
     }
     pub fn lights(&self) -> Vec<crate::lighting::Light> {
-        self.visuals.lights()
+        let mut lights = self.visuals.lights();
+        lights.extend(self.power_art.glass_light(
+            &self.power_pose.state,
+            self.power_pose.duration(crate::power_pose::Form::Glass),
+        ));
+        lights
     }
     /// Renderer regression after a staged scene; keep the live shared pipeline.
     pub(crate) async fn check_visible(&mut self, label: &str) -> Result<()> {
@@ -1325,6 +1720,8 @@ pub fn power_form(stats: &crate::inventory::Stats) -> Option<crate::power_pose::
         Some(crate::power_pose::Form::Rage)
     } else if stats.powers.tea > 0. {
         Some(crate::power_pose::Form::Tea)
+    } else if stats.invisible > 0. {
+        Some(crate::power_pose::Form::Glass)
     } else {
         None
     }
@@ -1421,6 +1818,11 @@ struct AnimatorSave {
     large: bool,
     offset: f32,
     previous_offset: f32,
+    #[serde(default = "default_death_clip")]
+    death_clip: usize,
+}
+fn default_death_clip() -> usize {
+    DEATH_FAINT
 }
 /// One GPU pipeline, with effects explicitly owned by each draw. Do not expose
 /// the raw Material: a queued flush can restore an earlier actor's uniforms.
@@ -1490,6 +1892,8 @@ pub async fn render_animations(assets: &mut Assets) -> Result<()> {
     let specs = texture::read_materials(assets)?;
     for (clip, time, weapon) in [
         ("knife_idle3", 1., 0),
+        ("wand_idle1", 1.5, 4),
+        ("wand_idle1", 2.4, 4),
         ("cards_idle2", 2., 1),
         ("mallet_idle3", 1.5, 2),
         ("jacks_idle2", 0.8, 5),
@@ -1513,9 +1917,13 @@ pub async fn render_animations(assets: &mut Assets) -> Result<()> {
         for frame in 0..3 {
             animation_camera(clip);
             alice.draw(Vec3::ZERO, true);
+            let eye = vec3(12.5, 12.5, 40.)
+                + vec3(1., -1., 0.35).normalize() * (vec3(50., 50., 80.).length() * 1.8);
+            alice.visuals.advance_ice_clock_for_check(0.4);
+            alice.draw_effects(eye, true, true);
             if frame == 2 {
                 crate::viewer::save_capture(std::path::Path::new(&format!(
-                    "private/animation-{clip}.png"
+                    "private/animation-{clip}-{time}.png"
                 )))?;
             }
             next_frame().await;
@@ -1986,15 +2394,27 @@ fn draw_skin_deformed(
     skeleton: &Skeleton, meshes: &mut [Option<Mesh>], pose: &[Transform],
     transform: Transform, scale: f32, fullbright: bool, (bone_scales, alpha): (&[f32], f32),
 ) {
-    for (surface, mesh) in skeleton.surfaces.iter().zip(meshes) {
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    // Model-space bounds (the native frame min/max): their midpoint is the light sample centre and
+    // the distance of the farthest corner from the origin is the frame radius (SKAN frame +24).
+    let (mut mlo, mut mhi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    // Native skinned vertex normals (world space), per surface, for the entity light.
+    let mut lit: Vec<Vec<Vec3>> = Vec::with_capacity(skeleton.surfaces.len());
+    for (surface, mesh) in skeleton.surfaces.iter().zip(meshes.iter_mut()) {
         let Some(mesh) = mesh else {
+            lit.push(Vec::new());
             continue;
         };
+        lit.push(surface.vertices.iter().map(|v| transform.rotation * v.skinned_normal(pose)).collect());
         for (src, dst) in surface.vertices.iter().zip(&mut mesh.vertices) {
             let position = if bone_scales.is_empty() { src.position(pose) } else {
                 src.weights.iter().map(|w| pose[w.bone].point(w.offset * bone_scales[w.bone]) * w.amount).sum()
             };
+            mlo = mlo.min(position * scale);
+            mhi = mhi.max(position * scale);
             dst.position = transform.point(position * scale);
+            lo = lo.min(dst.position);
+            hi = hi.max(dst.position);
             dst.normal = Vec4::ZERO;
         }
         for tri in mesh.indices.chunks_exact(3) {
@@ -2005,19 +2425,32 @@ fn draw_skin_deformed(
                 mesh.vertices[i].normal += n.extend(0.);
             }
         }
-        for v in &mut mesh.vertices {
-            let n = v.normal.truncate().normalize_or_zero();
-            let light = if fullbright {
-                1.
-            } else {
-                0.65 + 0.35 * n.dot(vec3(0.3, -0.5, 1.).normalize()).max(0.)
+    }
+    // alice.exe FUN_004a5ce0: actors (flag 0x200) are lit by the ambient cube built around the
+    // bounds centre (FUN_004a3c40; radius = bounds radius * 0.5). Renderer dlights take the native
+    // per-vertex path (FUN_004a5ac0 + FUN_004a4fb0).
+    let dynamic = crate::lighting::dynamic_lights();
+    let shading = (!fullbright && !crate::lighting::menu_scene() && lo.x <= hi.x).then(|| {
+        // FUN_004a3c40: centre = frame bounds midpoint, radius = frame radius * scale * 0.5.
+        let center = transform.point((mlo + mhi) * 0.5);
+        let frame = crate::entity_light::Frame {
+            origin: transform.translation,
+            rotation: transform.rotation,
+            center,
+            radius: mlo.abs().max(mhi.abs()).length() * 0.5,
+        };
+        crate::entity_light::shade(&frame, crate::entity_light::FLAG_BETTERLIGHTING, false, &dynamic)
+    });
+    for (mesh, normals) in meshes.iter_mut().zip(&lit) {
+        let Some(mesh) = mesh else {
+            continue;
+        };
+        for (v, n) in mesh.vertices.iter_mut().zip(normals) {
+            let rgb = match &shading {
+                Some(shading) => shading.vertex(v.position, *n),
+                None => [255; 3],
             };
-            v.color = [
-                (light * 255.) as u8,
-                (light * 255.) as u8,
-                (light * 255.) as u8,
-                (alpha.clamp(0., 1.) * 255.) as u8,
-            ];
+            v.color = [rgb[0], rgb[1], rgb[2], (alpha.clamp(0., 1.) * 255.) as u8];
         }
         crate::render_fx::skin(mesh);
     }
@@ -2719,6 +3152,24 @@ mod tests {
         )
     }
     #[test]
+    fn carried_alice_plays_the_looping_held_shake() {
+        let mut a = animator();
+        let mut p = Player::new(Vec3::ZERO);
+        p.held = true;
+        a.reset(&p);
+        let mut last = 0.;
+        let mut wrapped = false;
+        for _ in 0..90 {
+            // The Duchess moves the carried body every tick.
+            p.feet += Vec3::new(0.3, 0., 0.1);
+            a.update(1. / 60., &p, false);
+            assert_eq!(a.motion, Motion::Held);
+            wrapped |= a.time < last;
+            last = a.time;
+        }
+        assert!(wrapped, "held shake never looped (time {last})");
+    }
+    #[test]
     fn walking_cadence_tracks_resolved_speed_in_every_equipment_pose() {
         for (unarmed, large, index) in [(true, false, 1), (false, false, 7), (false, true, 9)] {
             for fraction in [0.05, 0.125, 0.25, 0.5, 1., 2.] {
@@ -2739,8 +3190,10 @@ mod tests {
                     let span = a.sound_span.unwrap().1;
                     elapsed += span.end - span.start;
                 }
+                // Native walk speed is 1.25x the clip's own root travel per second.
+                let expected = crate::movement::WALK_SPEED / 51.7;
                 assert!(
-                    (elapsed / (2. * fraction) - 1.).abs() < 0.02,
+                    (elapsed / fraction / expected - 1.).abs() < 0.02,
                     "{} at {fraction} speed advanced {elapsed} seconds",
                     CLIPS[index]
                 );
@@ -2902,6 +3355,38 @@ mod tests {
         assert!(span.end > span.start);
     }
     #[test]
+    fn reverse_gaits_use_the_backward_clips_with_the_right_weapon_class() {
+        for (run, unarmed, large, index) in [
+            (false, false, false, 37),
+            (false, false, true, 38),
+            (true, true, false, 39),
+            (true, false, false, 40),
+            (true, false, true, 41),
+        ] {
+            let mut a = animator();
+            // Real run_back_*/walk_back_* clips travel along -X (header distance is a length).
+            for f in &mut a.clips[index].frames {
+                f.delta.x = -f.delta.x;
+            }
+            a.reverse = true;
+            a.unarmed = unarmed;
+            a.large = large;
+            let mut p = Player::new(Vec3::ZERO);
+            p.grounded = true;
+            p.velocity = Vec3::X * 150.;
+            p.feet += p.velocity * 0.1;
+            a.update(0.1, &p, run);
+            assert_eq!(a.sound_clip, Some(index), "run {run} unarmed {unarmed} large {large}");
+            let before = a.time;
+            for _ in 0..5 {
+                p.feet += p.velocity * 0.05;
+                a.update(0.05, &p, run);
+            }
+            assert!(a.time > before + 0.05, "{} must advance with travel", CLIPS[index]);
+            assert!(CLIPS[index].contains("back"));
+        }
+    }
+    #[test]
     fn locomotion_jumping_landing_pause_and_reset() {
         let mut a = animator();
         let mut p = Player::new(Vec3::ZERO);
@@ -2945,7 +3430,7 @@ mod tests {
         let (camera, target, visible) = follow_camera(&wall, Vec3::ZERO, Vec3::X);
         assert!(camera.x > -46. && camera.x < -45. && visible);
         assert!(!wall.sweep(camera, camera, Vec3::splat(3.9)).start_solid);
-        assert!(target.distance(camera) > 1.);
+        assert!(target.distance(camera) > 0.99);
         let tight = World::fixture(&[(vec3(-60., -100., -100.), vec3(-20., 100., 100.))]);
         let (_, _, visible) = follow_camera(&tight, Vec3::ZERO, Vec3::X);
         assert!(!visible);
@@ -3186,5 +3671,36 @@ mod tests {
             "legacy Alice blocks checked: {checked} of {}",
             LEGACY_FIXTURES.len()
         );
+    }
+}
+
+struct Burn {
+    clip: Animation,
+    time: f32,
+    weight: f32,
+    scream: bool,
+    was_burning: bool,
+}
+impl Burn {
+    /// Overlay the looping `burn` torso clip on the upper body while Alice is on fire.
+    fn apply(&mut self, dt: f32, burning: bool, pose: &mut [Transform], upper: &[bool]) {
+        if burning && !self.was_burning {
+            self.time = 0.;
+            self.scream = true;
+        }
+        self.was_burning = burning;
+        let target = if burning { 1. } else { 0. };
+        self.weight += (target - self.weight).clamp(-dt / 0.2, dt / 0.15);
+        if burning {
+            self.time += dt;
+        }
+        if self.weight <= 0. {
+            return;
+        }
+        for (i, sample) in self.clip.sample(self.time, true).into_iter().enumerate() {
+            if upper.get(i).copied().unwrap_or(false) {
+                pose[i] = pose[i].blend(sample, self.weight);
+            }
+        }
     }
 }

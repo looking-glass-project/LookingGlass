@@ -277,6 +277,12 @@ impl Funhouse {
     }
 }
 impl LevelController for Funhouse {
+    fn visit_essences(&self, local: Option<usize>, emit: &mut dyn FnMut(crate::loot::Grade, Vec3, f32)) {
+        if let Some(at) = self.visible_essence(local) {
+            emit(crate::loot::Grade::Medium, at, self.saved.time);
+        }
+    }
+
     fn id(&self) -> &'static str {
         "funhouse"
     }

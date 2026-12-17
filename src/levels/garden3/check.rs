@@ -137,6 +137,7 @@ pub(super) fn check(a: &mut Assets) -> Result<()> {
             &w,
             Controls {
                 wish: Vec2::Y,
+                run: true, // The marble moves at 175 units/s, faster than walking.
                 ..Default::default()
             },
         );

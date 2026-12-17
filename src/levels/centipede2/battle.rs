@@ -5,6 +5,9 @@ use crate::{
     combat::{self, DamageKind},
 };
 const STEP: f32 = 1. / 120.;
+/// `turnspeed 10` is degrees per 20 Hz think tick.
+const TURN_RATE: f32 = 10. * std::f32::consts::PI / 180. / 0.05;
+const THINK: f32 = 0.05;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Action {
     Walk,
@@ -53,6 +56,16 @@ pub(super) struct Battle {
     pub grab_feet: Vec3,
     pub victim_feet: Vec3,
     pub larvae: Vec<Insect>,
+    /// Spawn serial per larva slot: slots are reused, but a death reward belongs to one larva.
+    #[serde(default)]
+    pub larva_ids: Vec<u32>,
+    #[serde(default)]
+    pub larva_serial: u32,
+    /// Sidestep heading while the direct approach is blocked (Chase's ChooseRandomDirection fan).
+    #[serde(default)]
+    pub detour: f32,
+    #[serde(default)]
+    pub detour_until: f32,
     pub shots: Vec<Shot>,
     pub random: u32,
     pub accumulator: f64,
@@ -61,6 +74,20 @@ pub(super) struct Battle {
     pub blood_age: f32,
     pub decision: f32,
     pub quake: f32,
+    #[serde(default)]
+    pub age: f32,
+    #[serde(default)]
+    pub tick: f32,
+    #[serde(default)]
+    pub clock: f32,
+    #[serde(default)]
+    pub anim_done: bool,
+    #[serde(default)]
+    pub seen: bool,
+    #[serde(default)]
+    pub seen_next: f32,
+    #[serde(default)]
+    pub limit: f32,
 }
 impl Battle {
     pub fn new(pose: Transform) -> Self {
@@ -79,6 +106,10 @@ impl Battle {
             grab_feet: Vec3::ZERO,
             victim_feet: Vec3::ZERO,
             larvae: vec![],
+            larva_ids: vec![],
+            larva_serial: 0,
+            detour: 0.,
+            detour_until: 0.,
             shots: vec![],
             random: 0xc312f2,
             accumulator: 0.,
@@ -87,6 +118,13 @@ impl Battle {
             blood_age: 5.,
             decision: 1.,
             quake: 0.,
+            age: 0.,
+            tick: 0.,
+            clock: 0.,
+            anim_done: false,
+            seen: false,
+            seen_next: 0.,
+            limit: 0.,
         }
     }
     pub fn validate(&self) -> Result<()> {
@@ -175,9 +213,78 @@ impl Battle {
         self.random = self.random.wrapping_mul(1664525).wrapping_add(1013904223);
         (self.random >> 16) % 100 < n
     }
+    /// Native CHANCE: `(rand() & 0x7fff) / 32768 < p`, rolled on each evaluation.
+    fn chance(&mut self, p: f32) -> bool {
+        self.random = self.random.wrapping_mul(1664525).wrapping_add(1013904223);
+        (((self.random >> 16) & 0x7fff) as f32 / 32768.) < p
+    }
+    /// Native ATTACK_STAGEn: a legless Watch state whose transitions fire in script order within
+    /// the same think tick. `None` is the `APPROACH_STAGEn : default` fallthrough.
+    fn attack(&mut self, range: f32, can_jump: bool, sight: bool) -> Option<Action> {
+        let near = range < 400.;
+        match self.stage {
+            1 => {
+                if !near && self.chance(0.5) {
+                    Some(Action::Larvae)
+                } else if !near || !can_jump {
+                    Some(Action::Spit)
+                } else if sight {
+                    Some(Action::Ready)
+                } else {
+                    None
+                }
+            }
+            2 => {
+                if !near && self.chance(0.2) {
+                    Some(Action::Charge)
+                } else if !near && self.chance(0.5) {
+                    Some(Action::Larvae)
+                } else if !near || !can_jump {
+                    Some(Action::Spit)
+                } else if self.chance(0.75) || range < 300. {
+                    Some(Action::Ready)
+                } else {
+                    None
+                }
+            }
+            _ => {
+                if range >= 700. && self.chance(0.7) || !can_jump {
+                    Some(Action::Spit)
+                } else if !near && self.chance(0.4) {
+                    Some(Action::Charge)
+                } else if near {
+                    match self.cycle {
+                        0 => Some(Action::Strike),
+                        1 => Some(Action::Ready),
+                        _ => Some(Action::Larvae),
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    }
+    /// Native CAN_JUMP_TO_ENEMY is Actor::CanWalkTo (fgamex86 0x1000ae40): the actor's own
+    /// bounding box is swept from its origin lifted 31 units to the target lifted 31 units
+    /// (stride is distance*8, so one step covers the whole line), a clear sweep is required,
+    /// and the ground reached must lie within 62 units of the target height.
+    fn can_walk(&self, world: &World, to: Vec3) -> bool {
+        let lift = Vec3::Z * 31.;
+        let half = vec3(128., 128., 226.);
+        let centre = Vec3::Z * 226.;
+        let trace = world.sweep(self.pose.translation + centre + lift, to + centre + lift, half);
+        !trace.start_solid && trace.fraction >= 1. && (to.z - self.pose.translation.z).abs() <= 62.
+    }
+    /// Axis-aligned contact between the Centipede's +-128 box and the player's hull.
+    fn touching(&self, feet: Vec3) -> bool {
+        let d = feet - self.pose.translation;
+        d.x.abs() < 128. + 15. && d.y.abs() < 128. + 15. && d.z > -56. && d.z < 452.
+    }
     pub fn set(&mut self, a: Action) {
         self.action = a;
         self.time = 0.;
+        self.age = 0.;
+        self.anim_done = false;
         self.serial = self.serial.wrapping_add(1);
     }
     pub fn clip(&self) -> &'static str {
@@ -262,6 +369,20 @@ impl Battle {
                 .map(|(i, l)| l.target(BASE + 100 + i)),
         );
         targets
+    }
+    pub fn loot_sources(&self) -> Vec<crate::loot::Source> {
+        // The boss's bugs are the original larva actors: each death drops a small essence.
+        self.larvae
+            .iter()
+            .enumerate()
+            .map(|(i, l)| crate::loot::Source {
+                id: super::BASE + 1000 + self.larva_ids.get(i).copied().filter(|n| *n > 0).unwrap_or(900 + i as u32) as usize,
+                feet: l.feet,
+                grade: crate::loot::Grade::Small,
+                dead: l.health <= 0.,
+                corpse_visible: false,
+            })
+            .collect()
     }
     pub fn hit(&mut self, h: Hit, d: &data::Data) -> Option<&'static str> {
         if h.id >= BASE + 100 {
@@ -354,25 +475,65 @@ impl Battle {
             }
         }
     }
-    fn move_toward(&mut self, w: &World, delta: Vec3, speed: f32) {
+    fn move_toward(&mut self, w: &World, delta: Vec3, speed: f32, slide: bool) -> bool {
         let dir = delta.with_z(0.).normalize_or_zero();
-        for angle in [0., 0.65, -0.65, 1.1, -1.1] {
-            let at = combat::walk_body(
+        let mut go = |this: &mut Self, angle: f32| {
+            // Actor::TryMove (fgamex86 0x10017020): the actor's own bounding box (+-128 x +-128 x
+            // 452 for the Centipede), 31 unit step, ground normal z >= 0.7, no corner support test.
+            let at = combat::walk_body_slope(
                 w,
-                self.pose.translation,
+                this.pose.translation,
                 Quat::from_rotation_z(angle) * dir * speed.clamp(0., 600.) * STEP,
-                vec3(96., 96., 96.),
+                vec3(128., 128., 226.),
+                0,
+                31.,
+                false,
+                0.7,
             );
-            if at.distance_squared(self.pose.translation) > 0.0001 {
-                self.pose.translation = at;
-                break;
+            let moved = at.distance_squared(this.pose.translation) > 0.0001;
+            if moved {
+                this.pose.translation = at;
+            }
+            moved
+        };
+        // Chase steers with a 360 degree fan in 45 degree steps (the original's
+        // ChooseRandomDirection, fgamex86 0x1002c2d0) once the straight line is blocked;
+        // a chosen sidestep is kept for 2.0 s (Chase state 2, fgamex86 0x100ed7b0; DAT_1015c210) and
+        // re-picked when it is blocked again.
+        if slide && self.clock < self.detour_until && go(self, self.detour) {
+            return true;
+        }
+        for angle in if slide { &[0., 0.65, -0.65, 1.1, -1.1][..] } else { &[0.][..] } {
+            if go(self, *angle) {
+                return true;
             }
         }
+        if slide {
+            let first = if self.roll(50) { 1. } else { -1. };
+            for k in [2., 3., 4.] {
+                for sign in [first, -first] {
+                    let angle = sign * k * std::f32::consts::FRAC_PI_4;
+                    if go(self, angle) {
+                        self.detour = angle;
+                        self.detour_until = self.clock + 2.;
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
     fn step(&mut self, world: &World, player: &mut Player, notarget: bool, pair: Option<[combat::PlayerTarget; 2]>, d: &data::Data, out: &mut Feedback) {
         let clip = self.clip();
         let old = self.time;
         self.time = (self.time + STEP).min(3600.);
+        self.age = (self.age + STEP).min(3600.);
+        self.clock += STEP;
+        self.tick += STEP;
+        let think = self.tick + 1e-6 >= THINK;
+        if think {
+            self.tick = (self.tick - THINK).max(0.);
+        }
         self.blood_age = (self.blood_age + STEP).min(5.);
         self.quake = (self.quake - STEP).max(0.);
         let rig = d.boss();
@@ -396,6 +557,7 @@ impl Battle {
         }
         for l in &mut self.larvae {
             l.notarget = pair.is_none() && notarget;
+            l.anchor = if pair.is_none() { player.back_tag } else { None };
             l.opponents.summon = None;
             l.opponents.players = pair;
             l.step(world, player.feet + Vec3::Z * 32., d, out);
@@ -473,70 +635,72 @@ impl Battle {
         let distance = delta.truncate().length();
         if matches!(
             self.action,
-            Action::Walk | Action::Ready | Action::Spit | Action::Larvae | Action::Strike
+            Action::Walk | Action::Ready | Action::Crush | Action::Spit | Action::Larvae | Action::Strike
         ) && !notarget
         {
             let yaw = self.pose.rotation.to_euler(EulerRot::ZYX).0;
             let turn = (delta.y.atan2(delta.x) - yaw + std::f32::consts::PI)
                 .rem_euclid(std::f32::consts::TAU)
                 - std::f32::consts::PI;
-            self.pose.rotation = Quat::from_rotation_z(yaw + turn.clamp(-2. * STEP, 2. * STEP));
+            self.pose.rotation = Quat::from_rotation_z(yaw + turn.clamp(-TURN_RATE * STEP, TURN_RATE * STEP));
         }
         match self.action {
             Action::Walk => {
                 if notarget {
                     return;
                 }
-                if distance > 240. {
-                    self.move_toward(world, delta, d.speed("c_centipede", clip));
+                // GetCloseToEnemy keeps seeking until contact; the player's box blocks the hull.
+                if !self.touching(player.feet) {
+                    self.move_toward(world, delta, d.speed("c_centipede", clip), true);
                 }
                 if (old / frame / 5.).floor() != (self.time / frame / 5.).floor() {
                     self.melee(world, player, pair, 0.5, out);
                 }
-                self.decision = (self.decision - STEP).max(0.);
-                if self.decision == 0. {
-                    self.decision = 1.;
-                    let sight = world
-                        .sweep(
-                            self.pose.translation + Vec3::Z * 96.,
-                            player.feet + Vec3::Z * 32.,
-                            Vec3::ZERO,
-                        )
-                        .fraction
-                        >= 0.99;
-                    if sight {
-                        let action = if distance < 400. {
-                            if self.stage == 3 {
-                                match self.cycle {
-                                    0 => Action::Strike,
-                                    1 => Action::Ready,
-                                    _ => Action::Larvae,
-                                }
-                            } else if self.stage == 2 && distance >= 300. && !self.roll(75) {
-                                Action::Walk
-                            } else {
-                                Action::Ready
-                            }
-                        } else if self.stage == 3 && distance > 700. && self.roll(70) {
-                            Action::Spit
-                        } else if self.stage == 3 || self.stage == 2 && self.roll(20) {
-                            Action::Charge
-                        } else if self.stage == 1 && self.roll(20) {
-                            Action::Ready
-                        } else if self.roll(50) {
-                            Action::Larvae
-                        } else {
-                            Action::Spit
-                        };
-                        if action == Action::Strike {
-                            self.grab_camera = player.feet + vec3(80., 280., 200.);
-                            self.victim_feet = player.feet;
-                        }
-                        self.set(action);
-                    }
-                }
                 if self.time >= duration {
                     self.time -= duration;
+                    // ANIM_DONE is sticky until the state changes.
+                    self.anim_done = true;
+                }
+                if think {
+                    // CAN_SEE_ENEMY is cached between sight checks.
+                    if self.clock >= self.seen_next {
+                        self.seen_next = self.clock + 0.25;
+                        self.seen = world
+                            .sweep(
+                                self.pose.translation + Vec3::Z * 96.,
+                                player.feet + Vec3::Z * 32.,
+                                Vec3::ZERO,
+                            )
+                            .fraction
+                            >= 0.99;
+                    }
+                    let range = delta.length();
+                    let go = if !self.anim_done {
+                        false
+                    } else if self.stage == 1 && range >= 400. && self.chance(0.2) {
+                        self.set(Action::Ready);
+                        return;
+                    } else {
+                        self.age > 1. && (range < 400. || self.seen && self.chance(0.5))
+                    };
+                    if go {
+                        let can_jump = self.can_walk(world, player.feet);
+                        let seen = self.seen;
+                        match self.attack(range, can_jump, seen) {
+                            Some(action) => {
+                                if action == Action::Strike {
+                                    self.grab_camera = player.feet + vec3(80., 280., 200.);
+                                    self.victim_feet = player.feet;
+                                }
+                                if action == Action::Charge {
+                                    self.limit = 1. + self.chance(0.5) as u8 as f32 * 0.5;
+                                }
+                                self.set(action);
+                            }
+                            // APPROACH_STAGEn : default re-enters the walk.
+                            None => self.set(Action::Walk),
+                        }
+                    }
                 }
             }
             Action::Ready => {
@@ -580,6 +744,9 @@ impl Battle {
                                 );
                                 // A malformed original second launch token is resolved to 250 units/s.
                                 l.launch(aim * if n == 0 { 150. } else { 250. } + Vec3::Z * 150.);
+                                self.larva_serial += 1;
+                                self.larva_ids.resize(self.larvae.len().max(slot + 1), 0);
+                                self.larva_ids[slot] = self.larva_serial;
                                 if slot == self.larvae.len() {
                                     self.larvae.push(l);
                                 } else {
@@ -607,24 +774,38 @@ impl Battle {
                 }
             }
             Action::Charge => {
-                self.move_toward(world, self.pose.rotation * Vec3::X, 400.);
+                // turnspeed 0.001: the heading is frozen for the whole run.
+                let moved = self.move_toward(
+                    world,
+                    self.pose.rotation * Vec3::X,
+                    d.speed("c_centipede", "attack_juggernaught"),
+                    false,
+                );
                 self.quake = 0.15;
-                if distance < 240. || self.time > 3. {
-                    self.melee(world, player, pair, if self.stage == 2 { 25. } else { 35. }, out);
-                    self.set(Action::Ready);
+                if think {
+                    let ended = self.touching(player.feet)
+                        || !moved
+                        || !self.can_walk(world, player.feet)
+                        || self.stage == 2 && self.age >= self.limit
+                        || self.stage == 3
+                            && (world
+                                .sweep(
+                                    self.pose.translation + Vec3::Z * 96.,
+                                    player.feet + Vec3::Z * 32.,
+                                    Vec3::ZERO,
+                                )
+                                .fraction
+                                < 0.99
+                                || self.age > 6.);
+                    if ended {
+                        self.melee(world, player, pair, if self.stage == 2 { 25. } else { 35. }, out);
+                        self.set(Action::Walk);
+                    }
                 }
             }
             Action::Strike => {
                 if self.time >= duration {
-                    self.grabbed = (pair.is_none() || !notarget) && distance < 400.
-                        && world
-                            .sweep(
-                                self.tag(d, "tag_mandibles").translation,
-                                player.feet + Vec3::Z * 32.,
-                                Vec3::ZERO,
-                            )
-                            .fraction
-                            >= 0.99;
+                    self.grabbed = (pair.is_none() || !notarget) && delta.length() < 400.;
                     self.grab_feet = player.feet;
                     if self.grabbed {
                         self.set(Action::Shake);

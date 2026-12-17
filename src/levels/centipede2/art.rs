@@ -101,16 +101,22 @@ impl LevelArt for Art {
         for larva in &b.larvae {
             let pose = Transform {
                 translation: larva.feet,
-                rotation: Quat::from_rotation_z(larva.yaw),
+                rotation: match larva.anchor {
+                    Some((_, r)) if larva.phase == crate::burrow::Phase::Suck => r,
+                    _ => Quat::from_rotation_z(larva.yaw),
+                },
             };
-            self.actors.get_mut("c_larva").unwrap().draw(
-                larva.clip(),
-                larva.sample_time(&o.data),
-                larva.loops(),
-                pose,
-                larva.visual_scale(&o.data),
-                bright,
-            );
+            let actor = self.actors.get_mut("c_larva").unwrap();
+            crate::lighting::without_lights_near(larva.feet + Vec3::Z * 10., 1., || {
+                actor.draw(
+                    larva.clip(),
+                    larva.sample_time(&o.data),
+                    larva.loops(),
+                    pose,
+                    larva.visual_scale(&o.data),
+                    bright,
+                );
+            });
         }
         if let Some((clip, time, looping, pose, scale)) = o.alice_performance() {
             self.actors
@@ -142,9 +148,9 @@ impl LevelArt for Art {
                 cat.draw("sit_idle1", o.saved.time, true, pose, 1., bright);
             }
         }
-        if let Some(position) = o.personal_essence(self.local_player) {
-            self.essence.draw(crate::loot::Grade::Medium, position, atm, camera, o.saved.clock);
-        }
+        o.visit_essences(self.local_player, &mut |grade, at, clock| {
+            self.essence.draw(grade, at, atm, camera, clock);
+        });
         if let Some(acid) = &mut self.acid {
             for s in b.shots.iter().filter(|s| s.ended.is_none()) {
                 acid.draw_frame(

@@ -116,13 +116,13 @@ fn run(r: &mut Route, secret: bool) -> Result<()> {
         vec3(884., 4056., 64.),
         vec3(0., 4096., 64.),
         vec3(0., 3500., 64.),
-        vec3(-140., 3300., 64.),
+        vec3(0., 3300., 64.),
     ] {
         r.walk(goal, false)?;
         r.clear(700.)?;
     }
-    r.navigate(vec3(208., 3300., 400.))?;
-    r.navigate(vec3(-32., 3496., 384.))?;
+    // The left shelf tips out from the aisle toward the west balcony.
+    r.navigate(vec3(-500., 3300., 384.))?;
     for goal in [
         vec3(-464., 3520., 384.),
         vec3(-464., 3800., 384.),

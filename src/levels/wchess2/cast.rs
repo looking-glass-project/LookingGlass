@@ -39,6 +39,10 @@ pub(super) struct Actor {
     pub foe: Option<String>,
     pub walk: Option<Walk>,
     pub piece: CombatPiece,
+    /// Feet at the previous door step. Native Actor::Think (fgamex86 0x10022510)
+    /// only touches triggers after the origin changed since its last think.
+    #[serde(skip)]
+    pub last_feet: Option<Vec3>,
 }
 impl Actor {
     pub fn id(&self) -> usize {
@@ -157,6 +161,7 @@ pub(super) fn load(map: &Bsp) -> Result<Vec<Actor>> {
                 foe: None,
                 walk: None,
                 piece: p,
+                last_feet: None,
             });
         }
     }
@@ -328,6 +333,15 @@ impl Castle {
             .cast
             .iter()
             .filter(|a| a.piece.active && a.piece.health > 0. && a.damageable)
+            .map(|a| a.piece.target(a.id()))
+            .collect()
+    }
+    /// Living pieces block Alice's own movement (native BODY contents).
+    pub(super) fn cast_bodies(&self) -> Vec<Target> {
+        self.saved
+            .cast
+            .iter()
+            .filter(|a| a.piece.active && a.piece.health > 0.)
             .map(|a| a.piece.target(a.id()))
             .collect()
     }

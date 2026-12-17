@@ -248,6 +248,10 @@ pub trait LevelController: Any {
     fn take_presentation_event(&mut self) -> Option<&'static str> { None }
     /// Authored emitter visibility and binding; server breath points are independent.
     fn particles(&self, _steam: &mut crate::particles::Steam) {}
+    /// Visit-owned pickups use the same local visibility and animation clock
+    /// when gathering lights and drawing their meshes.
+    fn visit_essences(&self, _local: Option<usize>, _emit: &mut dyn FnMut(crate::loot::Grade, Vec3, f32)) {}
+
     /// Animated lights owned by this visit, selected with ordinary world lights.
     fn lights(&self) -> Vec<crate::lighting::Light> { Vec::new() }
 

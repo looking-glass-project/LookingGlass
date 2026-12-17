@@ -147,10 +147,9 @@ impl LevelArt for Art {
                 }
             }
         }
-        if let Some(at) = f.personal_essence(self.local_player) {
-            self.essence
-                .draw(crate::loot::Grade::Medium, at, atmo, camera, f.saved.clock);
-        }
+        f.visit_essences(self.local_player, &mut |grade, at, clock| {
+            self.essence.draw(grade, at, atmo, camera, clock);
+        });
     }
     fn handoff_pose(&self) -> Option<&crate::cinematic::ActorPose> {
         self.alice.handoff_pose()

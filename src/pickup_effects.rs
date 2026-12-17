@@ -51,35 +51,70 @@ impl Effect {
         }
         Ok(effect)
     }
+    pub fn duration(&self) -> f32 {
+        self.duration
+    }
+    pub fn frame_time(&self) -> f32 {
+        self.model.frame_time
+    }
+    fn pose(&self, origin: Vec3, spin: f32, t: f32, tag: Option<&str>) -> Transform {
+        let looping = self.clip == "idle";
+        let rotation = Quat::from_rotation_z(t * spin);
+        let Some(points) = tag.and_then(|tag| self.model.tags.get(tag)) else {
+            return Transform {
+                translation: origin,
+                rotation,
+            };
+        };
+        let frame = t.max(0.) / self.model.frame_time;
+        let frame = if looping {
+            frame % points.len() as f32
+        } else {
+            frame.min((points.len() - 1) as f32)
+        };
+        let a = frame as usize;
+        let b = if looping {
+            (a + 1) % points.len()
+        } else {
+            (a + 1).min(points.len() - 1)
+        };
+        let axes = &self.model.tag_rotations[tag.unwrap()];
+        Transform {
+            translation: origin
+                + rotation * (points[a].lerp(points[b], frame.fract()) * self.scale),
+            rotation: rotation * axes[a].slerp(axes[b], frame.fract()),
+        }
+    }
+
+    // Resolve the same emitter switches and animated tag as the visible particles.
+    pub fn lights(
+        &self,
+        age: f32,
+        origin: Vec3,
+        declarations: &[(String, Option<String>, bool, crate::lighting::Light)],
+        lights: &mut Vec<crate::lighting::Light>,
+    ) {
+        let state = self.events.visual(
+            self.clip,
+            age,
+            self.duration,
+            self.model.frame_time,
+            self.clip == "idle",
+        );
+        for (name, tag, initial, light) in declarations {
+            if state.emitters.get(name).copied().unwrap_or(*initial) {
+                let pose = self.pose(origin, 0., age, tag.as_deref());
+                lights.push(crate::lighting::Light {
+                    position: pose.point(light.position * self.scale),
+                    ..*light
+                });
+            }
+        }
+    }
+
     pub fn draw(&self, age: f32, origin: Vec3, spin: f32, camera: Vec3, atmosphere: &Atmosphere) {
         let looping = self.clip == "idle";
-        let pose = |t: f32, tag: Option<&str>| {
-            let rotation = Quat::from_rotation_z(t * spin);
-            let Some(points) = tag.and_then(|tag| self.model.tags.get(tag)) else {
-                return Transform {
-                    translation: origin,
-                    rotation,
-                };
-            };
-            let frame = t.max(0.) / self.model.frame_time;
-            let frame = if looping {
-                frame % points.len() as f32
-            } else {
-                frame.min((points.len() - 1) as f32)
-            };
-            let a = frame as usize;
-            let b = if looping {
-                (a + 1) % points.len()
-            } else {
-                (a + 1).min(points.len() - 1)
-            };
-            let axes = &self.model.tag_rotations[tag.unwrap()];
-            Transform {
-                translation: origin
-                    + rotation * (points[a].lerp(points[b], frame.fract()) * self.scale),
-                rotation: rotation * axes[a].slerp(axes[b], frame.fract()),
-            }
-        };
+        let pose = |t: f32, tag: Option<&str>| self.pose(origin, spin, t, tag);
         // A template can draw many items in one frame. Never reuse another
         // item's birth positions; reconstruction also makes paused frames stable.
         for template in [&self.attached, &self.bursts].into_iter().flatten() {

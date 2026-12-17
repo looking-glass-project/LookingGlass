@@ -236,6 +236,7 @@ impl Template {
                 rotation,
                 hulls: std::sync::OnceLock::new(),
             })),
+            slick: false,
         }
     }
     pub fn counts(&self) -> (usize, usize) {

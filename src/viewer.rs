@@ -897,6 +897,8 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
     if crate::ui_probe::enabled() { crate::ui_probe::solo("solo-initial", &game_snapshot!()); }
     crate::frame_profile::finish_load();
     loop {
+        crate::platform::pace_frame(); // Steady macOS frame pacing; no-op elsewhere.
+        crate::platform::sync_fullscreen(&mut preferences); // Cmd+Return on macOS; no-op elsewhere.
         // Only completed active frames include the wait for presentation.
         let interval_start = crate::frame_profile::interval_start();
         crate::ui_probe::screen(if paused { "solo-paused" } else { "solo-play" }, &[], "");

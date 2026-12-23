@@ -28,6 +28,7 @@ mod collision;
 mod combat;
 mod console;
 mod coop;
+mod data_setup;
 mod decorations;
 mod dice;
 mod dismember;
@@ -77,6 +78,7 @@ mod pandemonium_render;
 mod pandemonium_route;
 mod particles;
 mod plants;
+mod platform;
 mod pool;
 mod pool_check;
 mod power_pose;
@@ -174,6 +176,10 @@ fn main() {
 }
 
 fn run() -> Result<()> {
+    platform::init_working_dir()?;
+    if data_setup::command()? {
+        return Ok(()); // Data check/import commands for the macOS Setup helper.
+    }
     if let Some(result) = coop::check::cli(&std::env::args().skip(1).collect::<Vec<_>>()) {
         return result;
     }

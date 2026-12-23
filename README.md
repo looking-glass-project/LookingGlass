@@ -13,6 +13,7 @@ original game executable, gameplay DLL and Alice: Madness Returns.
 [Visit the Looking Glass website](https://looking-glass-project.github.io/LookingGlass/) ·
 **[Download for Windows — play the full campaign](https://github.com/looking-glass-project/LookingGlass/releases/download/v0.33.0-preview.4/LookingGlass-Windows-x64-v0.33.0-preview.4.zip)** ·
 [Linux AppImage and source instructions](docs/INSTALL.md#linux-x86-64) ·
+[Build it on macOS](docs/INSTALL-macOS.md) ·
 [Watch the 78-second story showcase](#gameplay-showcase) ·
 [Report a bug](https://github.com/looking-glass-project/LookingGlass/issues/new/choose)
 
@@ -194,6 +195,7 @@ and bug-report requirements. Development shortcuts are under
 ## Documentation
 
 - [Installation](docs/INSTALL.md) and [controls](docs/CONTROLS.md)
+- [Build and play on macOS](docs/INSTALL-macOS.md) and [Mac known issues](docs/MACOS_KNOWN_ISSUES.md)
 - [Campaign route audit](docs/CAMPAIGN_RUN_AUDIT.md) and [known issues](docs/KNOWN_ISSUES.md)
 - [Validation](docs/VALIDATION.md) and [save behavior](docs/SAVES.md)
 - [Combat regression checks](docs/COMBAT_CHECKS.md), [desktop load profiling](docs/LOAD_PROFILING.md) and [Switch maintainer notes](docs/SWITCH_HANDOFF.md)

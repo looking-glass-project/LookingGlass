@@ -8,6 +8,10 @@
 /downloads/
 /data/
 /Alice1/
+# SwiftPM build output for the macOS Setup helper.
+/macos/SetupHelper/.build/
+# The assembled macOS app; it can contain the player's game data, so never share it.
+/build/
 # Game data, downloads and compiled/research artifacts must never enter Git.
 *.pk3
 *.7z

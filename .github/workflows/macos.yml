@@ -1,0 +1,21 @@
+name: macOS checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Audit public source
+        run: python3 tools/check_source.py --worktree
+      - name: Rust unit tests (no game data)
+        run: cargo test --locked
+      - name: Build and verify the app without game data
+        run: python3 tools/build_macos.py --no-data
